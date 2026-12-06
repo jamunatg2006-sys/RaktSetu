@@ -1,7 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts'
-import { AlertTriangle, RefreshCw, Plus, ArrowRightLeft, History, Network, Package, X } from 'lucide-react'
+import { AlertTriangle, RefreshCw, Plus, ArrowRightLeft, History, Network, Package, X, Sparkles } from 'lucide-react'
 import { api, daysLeft } from '@/components/api'
 import BloodBag from '@/components/BloodBag'
 import StatusPill from '@/components/StatusPill'
@@ -40,6 +40,21 @@ export default function BankView({ tick, say }) {
   const [dailyDemand, setDailyDemand] = useState('')
   const [safetyStock, setSafetyStock] = useState('')
   const [partialMap, setPartialMap] = useState({})
+  const [bankPred, setBankPred] = useState(null)
+  const [explainData, setExplainData] = useState(null)
+  const [explainLoading, setExplainLoading] = useState(false)
+
+  const openExplain = async (payload) => {
+    setExplainLoading(true)
+    try {
+      const res = await api.explainRec(payload)
+      setExplainData(res)
+    } catch (e) {
+      say(e.message, 'err')
+    } finally {
+      setExplainLoading(false)
+    }
+  }
 
   const load = () => {
     return Promise.allSettled([
@@ -51,7 +66,8 @@ export default function BankView({ tick, say }) {
       api.transfers(),
       api.stockHistory(bank, 'bank'),
       api.forecast(bank, 'platelet', 7),
-    ]).then(([s, u, r, q, l, tr, h, f]) => {
+      api.predictWastage({ site_id: bank }),
+    ]).then(([s, u, r, q, l, tr, h, f, pw]) => {
       if (s.status === 'fulfilled') setSites(s.value)
       if (u.status === 'fulfilled') setUnits(u.value)
       if (r.status === 'fulfilled') setRecs(r.value)
@@ -60,6 +76,7 @@ export default function BankView({ tick, say }) {
       if (tr.status === 'fulfilled') setTransfers(tr.value)
       if (h.status === 'fulfilled') setHistory(h.value)
       if (f.status === 'fulfilled') setForecast(f.value.points || f.value.days || [])
+      if (pw.status === 'fulfilled') setBankPred(pw.value)
     })
   }
 
@@ -373,6 +390,52 @@ export default function BankView({ tick, say }) {
               ))}
             </div>
           </GlassCard>
+
+          {/* Predictive Wastage Intelligence (This Bank) */}
+          {bankPred && (() => {
+            const sitePred = (bankPred.by_site || []).find((x) => x.site_id === bank)
+            const riskUnits = (bankPred.filtered_units || []).filter((u) => u.risk_level !== 'low')
+            return (
+              <GlassCard className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-serif-display text-xl font-bold text-[#2A0810] flex items-center gap-2">
+                    <Sparkles size={18} className="text-[#D91E3F]" /> AI Predictive Wastage Risk
+                  </h3>
+                  <Chip color="blue">{bankPred.method_label}</Chip>
+                </div>
+                {sitePred && (
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <Chip color="red">Critical: {sitePred.critical}</Chip>
+                    <Chip color="amber">High: {sitePred.high}</Chip>
+                    <Chip color="slate">Medium: {sitePred.medium}</Chip>
+                    <Chip color="green">Predicted Waste (7d): {sitePred.predicted_wasted}</Chip>
+                  </div>
+                )}
+                {(sitePred?.recommendations || []).length > 0 && (
+                  <ul className="text-xs text-[#2A0810]/80 list-disc pl-5 space-y-0.5">
+                    {sitePred.recommendations.map((recText, idx) => <li key={idx}>{recText}</li>)}
+                  </ul>
+                )}
+                {!riskUnits.length ? (
+                  <Empty msg="No medium/high/critical wastage risk units predicted at this bank." />
+                ) : (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto text-xs">
+                    {riskUnits.map((u) => (
+                      <div key={u.unit_id} className="flex flex-wrap items-center justify-between gap-2 bg-white/85 border border-[#D91E3F]/12 rounded-xl px-3 py-2">
+                        <span><b>{u.unit_id}</b> · {u.component} {u.abo_rh} · {u.remaining_hours}h left — {u.reason}</span>
+                        <div className="flex items-center gap-1.5">
+                          <StatusPill status={u.risk_level === 'critical' ? 'critical' : 'expiring'} label={u.risk_level} />
+                          {u.recommendation_ref && (
+                            <Btn small kind="ghost" onClick={() => setTab('exchanges')}>View Move</Btn>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </GlassCard>
+            )
+          })()}
         </div>
       )}
 
@@ -396,15 +459,27 @@ export default function BankView({ tick, say }) {
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <GlassCard className="lg:col-span-7 space-y-3">
-              <h3 className="font-serif-display text-xl font-bold text-[#2A0810]">Recommended Exchanges</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-serif-display text-xl font-bold text-[#2A0810]">Recommended Exchanges</h3>
+                {!myRecs.length && (
+                  <Btn small kind="ghost" onClick={() => openExplain({ type: 'do_nothing' })}>
+                    <span className="flex items-center gap-1"><Sparkles size={13} /> Explain Why Do Nothing</span>
+                  </Btn>
+                )}
+              </div>
               {!myRecs.length && <Empty msg="Do Nothing — no safe/useful transfer available right now." />}
               {myRecs.map((r, i) => {
                 const pUnits = Math.max(1, Math.min(r.units, Number(partialMap[i] ?? Math.max(1, r.units - 1))))
                 return (
                 <div key={i} className="rounded-2xl bg-white/90 border border-[#D91E3F]/15 p-4 space-y-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-[#D91E3F] text-white uppercase">{r.type.replace('_', ' ')}</span>
-                    <span className="font-bold text-sm text-[#2A0810]">{r.units}× {r.component} · {r.from_name} → {r.to_name}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-[#D91E3F] text-white uppercase">{r.type.replace('_', ' ')}</span>
+                      <span className="font-bold text-sm text-[#2A0810]">{r.units}× {r.component} · {r.from_name} → {r.to_name}</span>
+                    </div>
+                    <Btn small kind="ghost" onClick={() => openExplain({ from_site: r.from_site, to_site: r.to_site, component: r.component, type: r.type, units: r.units })}>
+                      <span className="flex items-center gap-1"><Sparkles size={12} /> Explain AI</span>
+                    </Btn>
                   </div>
                   <p className="text-xs text-[#2A0810]/75">{r.explanation}</p>
                   <div className="text-xs text-[#2A0810]/60 num">Waste {r.waste_before} → {r.waste_after} · {r.km} km · FEFO ✓</div>
@@ -593,6 +668,42 @@ export default function BankView({ tick, say }) {
               <div><b>Approved By:</b> {detailTx.approved_by || 'Pending'} · <b>Partner Approved:</b> {detailTx.partner_approved ? 'Yes' : 'No'}</div>
               <div><b>SBTC (Sim):</b> {detailTx.sbtc_reference || 'Pending'}</div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Explainable AI Modal */}
+      {(explainData || explainLoading) && (
+        <div className="fixed inset-0 z-50 bg-[#2A0810]/40 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setExplainData(null)}>
+          <div className="glass-strong w-full max-w-2xl p-6 space-y-3 max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <h4 className="font-serif-display text-xl font-bold text-[#2A0810]">Explainable AI Redistribution</h4>
+                {explainData && <Chip color={explainData.llm_used ? 'green' : 'blue'}>{explainData.llm_used ? `Groq (${explainData.model})` : 'Deterministic Fallback'}</Chip>}
+              </div>
+              <button onClick={() => setExplainData(null)} className="p-1 rounded-lg hover:bg-rose-50 cursor-pointer"><X size={18} /></button>
+            </div>
+            {explainLoading ? <Skeleton h={120} /> : explainData && (
+              <div className="space-y-3 text-xs text-[#2A0810]/85">
+                <div className="p-3 rounded-2xl bg-rose-50 border border-[#D91E3F]/20 font-semibold">{explainData.summary}</div>
+                <div><b>Why Recommended:</b><ul className="list-disc pl-5 mt-1 space-y-0.5">{(explainData.why_recommended || []).map((x, idx) => <li key={idx}>{x}</li>)}</ul></div>
+                <div><b>Expected Benefit:</b><ul className="list-disc pl-5 mt-1 space-y-0.5">{(explainData.expected_benefit || []).map((x, idx) => <li key={idx}>{x}</li>)}</ul></div>
+                <div><b>Alternative Decisions &amp; Constraints:</b><ul className="list-disc pl-5 mt-1 space-y-0.5">{(explainData.alternative_decisions || []).map((x, idx) => <li key={idx}>{x}</li>)}</ul></div>
+                {(explainData.unit_explanations || []).length > 0 && (
+                  <div>
+                    <b>Exact Optimizer-Selected Units (FEFO):</b>
+                    <div className="mt-1 space-y-1">
+                      {explainData.unit_explanations.map((u) => (
+                        <div key={u.id} className="bg-white rounded-xl px-3 py-1.5 border border-[#D91E3F]/10 flex flex-wrap justify-between gap-2">
+                          <span><b>{u.id}</b> · {u.component} {u.abo_rh} · {u.remaining_hours}h left</span>
+                          <span className="text-[#2A0810]/65">{u.selection_reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="text-[11px] text-[#2A0810]/60">Advisory only — human approval required before any transfer.</div>
+              </div>
+            )}
           </div>
         </div>
       )}

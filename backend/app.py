@@ -9,9 +9,19 @@ from .store import init, db, q_all, audit, engine, to_dict, Site, Unit, User, Re
 from .seed import seed
 from . import logic
 from . import ai_service
+from . import routing
 
 app = FastAPI(title="Blood & Platelet Exchange API")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+_raw_origins = os.getenv("CORS_ORIGINS") or os.getenv("FRONTEND_ORIGIN") or "*"
+_origins = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
+_allow_all = "*" in _origins or not _origins
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"] if _allow_all else _origins,
+    allow_credentials=not _allow_all,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 init()
 try:
     if not q_all("sites"):
@@ -252,6 +262,71 @@ def recs():
     for x in r:
         x["from_name"] = nm.get(x["from_site"]); x["to_name"] = nm.get(x["to_site"])
     return r
+
+@app.get("/api/wastage/predict")
+def predict_wastage_api(site_id: str = "", abo_rh: str = "", component: str = "", risk_level: str = "", horizon: str = "7d"):
+    if horizon not in ("24h", "48h", "72h", "7d"):
+        raise HTTPException(400, "horizon must be 24h, 48h, 72h, or 7d")
+    sites = q_all("sites")
+    um = units_map()
+    now = datetime.now()
+    events = q_all("stock_events")
+    rec_list = logic.propose(sites, um, now, max_per_day=10, ledger=q_all("ledger"))
+    out = logic.predict_wastage(sites, um, now, stock_events=events, recs=rec_list, horizon=horizon)
+    filtered_units = out["units"]
+    if site_id:
+        filtered_units = [u for u in filtered_units if u["site_id"] == site_id]
+    if abo_rh:
+        filtered_units = [u for u in filtered_units if u["abo_rh"] == abo_rh]
+    if component:
+        filtered_units = [u for u in filtered_units if u["component"] == component]
+    if risk_level:
+        filtered_units = [u for u in filtered_units if u["risk_level"] == risk_level]
+    if horizon != "7d":
+        filtered_units = [u for u in filtered_units if u["within_horizon"]]
+    out["filtered_units"] = filtered_units
+    return out
+
+@app.post("/api/wastage/predict/refresh")
+def refresh_wastage_api(horizon: str = "7d"):
+    res = predict_wastage_api(horizon=horizon)
+    bump()
+    return res
+
+@app.post("/api/recommendations/explain")
+def explain_rec_api(body: dict = {}):
+    sites = q_all("sites")
+    um = units_map()
+    now = datetime.now()
+    nm = {s["id"]: s["name"] for s in sites}
+    stale_sites = [s["name"] for s in sites if s.get("type") != "hospital" and logic.is_site_stale(s, now)]
+    rec_list = logic.propose(sites, um, now, max_per_day=10, ledger=q_all("ledger"))
+    for x in rec_list:
+        x["from_name"] = nm.get(x["from_site"], x["from_site"])
+        x["to_name"] = nm.get(x["to_site"], x["to_site"])
+
+    matched = None
+    if body.get("type") != "do_nothing" and body.get("from_site"):
+        matched = next(
+            (r for r in rec_list
+             if r["from_site"] == body.get("from_site")
+             and r["to_site"] == body.get("to_site")
+             and r["component"] == body.get("component", r["component"])
+             and (not body.get("type") or r["type"] == body.get("type"))),
+            None,
+        )
+    elif rec_list and body.get("type") != "do_nothing":
+        matched = rec_list[0]
+
+    explanation = ai_service.explain_redistribution(matched, {"stale_sites": stale_sites})
+    _log_ai(
+        "redistribution-explainer",
+        json.dumps({"from": body.get("from_site", ""), "to": body.get("to_site", ""), "type": explanation["recommendation_type"]}),
+        ["propose", "explain_redistribution"],
+        {"unit_ids": explanation.get("selected_unit_ids", []), "llm_used": explanation.get("llm_used")},
+        "en",
+    )
+    return explanation
 
 class Decide(BaseModel):
     from_site: str; to_site: str; component: str = "platelet"; units: int = 2
@@ -540,9 +615,10 @@ def _accept(rid, units=None, x_role="", x_site_id=""):
         s.add(Transfer(id=tid, request_id=r.id, from_site=bank_id, to_site=r.hospital_id, units=n, type="request",
               requested_by=r.hospital_id, approved_by=bank_id, status="approved",
               agent_id="", fee=400, component=r.component, proposed_by="human"))
-    task_info = mk_task(tid, hosp) if mode == "agent" else None
-    audit(bank_id, "request.accepted", rid, f"reserved {n}u"); bump()
-    return {"transfer_id": tid, "reserved": n, "task": task_info}
+    # Leave approved agent-delivery transfers unassigned so the operator can review
+    # AI Route Optimization & Agent Assignment before confirming dispatch.
+    audit(bank_id, "request.accepted", rid, f"reserved {n}u (mode={mode})"); bump()
+    return {"transfer_id": tid, "reserved": n, "status": "approved"}
 
 @app.post("/api/requests/{rid}/accept")
 def req_accept(rid: str, body: dict = {}, x_role: str = Header(default=""), x_site_id: str = Header(default="")):
@@ -665,20 +741,132 @@ def shift(aid: str, body: dict):
         if a: a.status = body.get("status", "on_shift")
     bump(); return {"ok": True}
 
+@app.post("/api/agents/{aid}/location")
+def update_agent_location(aid: str, body: dict):
+    lat = body.get("lat")
+    lng = body.get("lng")
+    if not routing.valid_coords(lat, lng):
+        raise HTTPException(400, "Invalid latitude or longitude coordinates")
+    now_iso = datetime.now().isoformat()
+    with db() as s:
+        a = s.query(Agent).filter_by(id=aid).first()
+        if not a:
+            raise HTTPException(404, "agent not found")
+        a.last_lat = float(lat)
+        a.last_lng = float(lng)
+        a.location_updated_at = now_iso
+        out = to_dict(a)
+    audit("agent", "agent.location-updated-demo", aid, f"{lat},{lng}")
+    bump()
+    return {"ok": True, "demo_location": True, "agent": out}
+
+@app.get("/api/transfers/{trid}/route-optimize")
+def route_optimize(trid: str):
+    trs = q_all("transfers")
+    tr = next((x for x in trs if x["id"] == trid), None)
+    if not tr:
+        raise HTTPException(404, "transfer not found")
+    reqs = {r["id"]: r for r in q_all("requests")}
+    req = reqs.get(tr.get("request_id", ""), {})
+    urgency = req.get("urgency", "normal")
+    needed_by = req.get("needed_by", "")
+    opt = logic.optimize_agent_assignment(
+        tr, q_all("agents"), site_dict(), tasks=q_all("tasks"),
+        now=datetime.now(), needed_by=needed_by, urgency=urgency,
+    )
+    explanation = ai_service.explain_route_assignment(opt, tr)
+    return {
+        "transfer": tr,
+        "optimization": opt,
+        "explanation": explanation,
+    }
+
+@app.post("/api/transfers/{trid}/assign-agent")
+def assign_transfer_agent(trid: str, body: dict):
+    agent_id = (body.get("agent_id") or "").strip()
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+    trs = q_all("transfers")
+    tr = next((x for x in trs if x["id"] == trid), None)
+    if not tr:
+        raise HTTPException(404, "transfer not found")
+    existing_tasks = [t for t in q_all("tasks") if t["transfer_id"] == trid and t["status"] in ("assigned", "accepted", "picked_up", "in_transit")]
+    if existing_tasks:
+        raise HTTPException(409, f"Transfer {trid} already has an active assigned task ({existing_tasks[0]['id']})")
+    reqs = {r["id"]: r for r in q_all("requests")}
+    req = reqs.get(tr.get("request_id", ""), {})
+    opt = logic.optimize_agent_assignment(
+        tr, q_all("agents"), site_dict(), tasks=q_all("tasks"),
+        now=datetime.now(), needed_by=req.get("needed_by", ""), urgency=req.get("urgency", "normal"),
+    )
+    chosen = next((a for a in opt.get("eligible_agents", []) if a["agent_id"] == agent_id), None)
+    if not chosen:
+        inel = next((a for a in opt.get("ineligible_agents", []) if a["agent_id"] == agent_id), None)
+        reason = "; ".join(inel.get("ineligible_reasons", [])) if inel else "Agent is not eligible for this transfer"
+        raise HTTPException(400, f"Agent {agent_id} failed eligibility checks: {reason}")
+
+    otp = f"{random.randint(1000, 9999)}"
+    now_iso = datetime.now().isoformat()
+    time_limit_h = max(1.0, round(chosen["total_duration_min"] / 60.0 + 1.0, 2))
+    with db() as s:
+        t_row = s.query(Transfer).filter_by(id=trid).first()
+        req_task = s.query(Task).filter_by(transfer_id=trid, status="requested").first()
+        if req_task:
+            task_id = req_task.id
+            req_task.agent_id = agent_id
+            req_task.status = "assigned"
+            req_task.assigned_at = now_iso
+            req_task.time_limit = time_limit_h
+            otp = req_task.otp
+        else:
+            task_id = "task-" + uuid.uuid4().hex[:8]
+            s.add(Task(
+                id=task_id, transfer_id=trid, agent_id=agent_id,
+                requested_by=body.get("requested_by", "operator"),
+                pickup_site=tr["from_site"], drop_site=tr["to_site"],
+                status="assigned", assigned_at=now_iso, picked_at="", delivered_at="",
+                otp=otp, time_limit=time_limit_h, qr_confirmed=0, progress=0.0,
+            ))
+        t_row.agent_id = agent_id
+        t_row.status = "assigned"
+        ag = s.query(Agent).filter_by(id=agent_id).first()
+        if ag:
+            ag.status = "busy"
+    audit("operator", "task.route-assigned", f"{task_id} -> {agent_id}", f"{chosen['total_distance_km']}km, {chosen['total_duration_min']}m")
+    bump()
+    return {"ok": True, "task_id": task_id, "agent_id": agent_id, "otp": otp, "route": chosen}
+
 @app.get("/api/tasks")
 def tasks(agent_id: str = ""):
     all_t = q_all("tasks")
     trs = {tr["id"]: tr for tr in q_all("transfers")}
+    reqs = {r["id"]: r for r in q_all("requests")}
+    sd = site_dict()
     um = units_map()
     for t in all_t:
         tr = trs.get(t["transfer_id"])
         if tr:
-            t["component"] = tr.get("component", "platelet")
+            comp = tr.get("component", "platelet")
+            req_eq, req_temp = logic.required_equipment_for(comp)
+            req = reqs.get(tr.get("request_id", ""), {})
+            t["component"] = comp
             t["units"] = tr.get("units", 1)
             t["transfer_type"] = tr.get("type", "give")
             t["request_id"] = tr.get("request_id", "")
-            cands = [u["id"] for u in um.get(tr["from_site"], []) if u["component"] == t["component"] and u["status"] in ("reserved", "available")]
+            t["urgency"] = req.get("urgency", "normal")
+            t["needed_by"] = req.get("needed_by", "")
+            t["required_equipment"] = req_eq
+            t["required_temp_range"] = req_temp
+            cands = [u["id"] for u in um.get(tr["from_site"], []) if u["component"] == comp and u["status"] in ("reserved", "available")]
             t["unit_ids"] = cands[:t["units"]]
+            a_site = sd.get(t["pickup_site"])
+            b_site = sd.get(t["drop_site"])
+            if a_site and b_site:
+                rt = routing.calculate_route(a_site["lat"], a_site["lng"], b_site["lat"], b_site["lng"])
+                t["route_distance_km"] = rt.get("distance_km", 0)
+                t["eta_min"] = rt.get("duration_min", 0)
+                t["route_provider"] = rt.get("provider", "osrm")
+                t["route_geometry"] = rt.get("geometry", [])
     if agent_id: return [t for t in all_t if t["agent_id"] in ("", agent_id)]
     return all_t
 
@@ -957,7 +1145,10 @@ def otp(tid: str, body: dict):
             for l in s.query(Ledger).filter_by(creditor=tr.from_site, debtor=tr.to_site, component=tr.component, status="open").all():
                 l.status = "settled"
             ag = s.query(Agent).filter_by(id=t.agent_id).first()
-            if ag and ag.kind == "human": ag.status = "on_shift"
+            if ag:
+                ag.completed_tasks = (ag.completed_tasks or 0) + 1
+                if ag.kind == "human":
+                    ag.status = "on_shift"
             t.status = "closed"
             audit("agent", "task.delivered-otp-ok", tid)
             bump(); return {"ok": True, "moved": moved}

@@ -2,11 +2,11 @@
 import { useEffect, useState } from 'react'
 import dynamic from 'next/dynamic'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, LineChart, Line, Legend, ComposedChart } from 'recharts'
-import { Users, AlertCircle, PackageCheck } from 'lucide-react'
+import { Users, AlertCircle, PackageCheck, RefreshCw, Sparkles, X } from 'lucide-react'
 import { api, daysLeft, speak } from '@/components/api'
 import ImpactCounter from '@/components/ImpactCounter'
 import StatusPill from '@/components/StatusPill'
-import { GlassCard, Btn, Chip, Skeleton, NumberTicker } from '@/components/ui'
+import { GlassCard, Btn, Chip, Empty, Skeleton, NumberTicker } from '@/components/ui'
 
 const RouteMap = dynamic(() => import('@/components/RouteMap'), { ssr: false })
 
@@ -19,6 +19,23 @@ export default function CoordView({ tick, say, lang, go }) {
   const [brief, setBrief] = useState('')
   const [optOn, setOptOn] = useState(true)
   const [revPeriod, setRevPeriod] = useState('weekly')
+  const [pred, setPred] = useState(null)
+  const [predErr, setPredErr] = useState('')
+  const [predLoading, setPredLoading] = useState(false)
+  const [wFilters, setWFilters] = useState({ site_id: '', abo_rh: '', component: '', risk_level: '', horizon: '7d' })
+  const [selUnit, setSelUnit] = useState(null)
+  const [explainData, setExplainData] = useState(null)
+  const [explainLoading, setExplainLoading] = useState(false)
+
+  const loadPred = (f = wFilters) => {
+    setPredLoading(true)
+    setPredErr('')
+    const params = Object.fromEntries(Object.entries(f).filter(([, v]) => v))
+    api.predictWastage(params)
+      .then(setPred)
+      .catch((e) => setPredErr(e.message || 'Failed to load predictions'))
+      .finally(() => setPredLoading(false))
+  }
 
   const load = () => {
     Promise.allSettled([api.overview(), api.sites(), api.units(), api.transfers(), api.agents()])
@@ -29,9 +46,23 @@ export default function CoordView({ tick, say, lang, go }) {
         if (tr.status === 'fulfilled') setTransfers(tr.value)
         if (fl.status === 'fulfilled') setFleet(fl.value)
       })
+    loadPred(wFilters)
   }
 
   useEffect(() => { load() }, [tick, lang])
+  useEffect(() => { loadPred(wFilters) }, [wFilters])
+
+  const openExplain = async (recRef) => {
+    setExplainLoading(true)
+    try {
+      const res = await api.explainRec(recRef || {})
+      setExplainData(res)
+    } catch (e) {
+      say(e.message, 'err')
+    } finally {
+      setExplainLoading(false)
+    }
+  }
   if (!ov) return <Skeleton h={200} />
 
   const expiringUnits = units.filter(u => u.status === 'available' && daysLeft(u.expires_at) <= 3)
@@ -228,6 +259,221 @@ export default function CoordView({ tick, say, lang, go }) {
           </ResponsiveContainer>
         </div>
       </GlassCard>
+
+      {/* AI Predictive Wastage Intelligence */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-serif-display text-xl font-bold text-[#3B0A16] flex items-center gap-1.5">
+                <Sparkles size={18} className="text-[#D91E3F]" /> AI Predictive Wastage Intelligence
+              </h3>
+              {pred?.method_label && <Chip color="blue">{pred.method_label}</Chip>}
+            </div>
+            <div className="text-xs text-[#3B0A16]/65 mt-0.5">
+              Advisory estimates from live DB inventory · {pred?.generated_at ? `Updated ${new Date(pred.generated_at).toLocaleTimeString()}` : 'Loading…'}
+            </div>
+          </div>
+          <Btn small kind="ghost" onClick={async () => { try { const r = await api.refreshWastage(); setPred(r); say('Wastage predictions refreshed') } catch (e) { say(e.message, 'err') } }}>
+            <span className="flex items-center gap-1"><RefreshCw size={13} /> Refresh Predictions</span>
+          </Btn>
+        </div>
+
+        {predErr ? (
+          <div className="rounded-2xl bg-rose-50 border border-rose-200 p-4 flex items-center justify-between text-xs text-rose-900">
+            <span>{predErr}</span>
+            <Btn small onClick={() => loadPred(wFilters)}>Retry</Btn>
+          </div>
+        ) : !pred && predLoading ? (
+          <Skeleton h={140} />
+        ) : pred && (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {[
+                ['Total At Risk', pred.summary?.total_at_risk ?? 0, 'text-[#D91E3F]'],
+                ['Predicted Waste (24h)', pred.horizons?.next_24h ?? 0, 'text-rose-700'],
+                ['Predicted Waste (48h)', pred.horizons?.next_48h ?? 0, 'text-amber-600'],
+                ['Predicted Waste (7d)', pred.horizons?.next_7d ?? 0, 'text-[#3B0A16]'],
+              ].map(([lbl, val, cls]) => (
+                <div key={lbl} className="bg-white/80 border border-[#D91E3F]/10 rounded-2xl p-3 text-center">
+                  <div className="text-[11px] font-semibold text-[#3B0A16]/65">{lbl}</div>
+                  <div className={`text-2xl font-extrabold num mt-0.5 ${cls}`}>{val}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Filters */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+              <select value={wFilters.site_id} onChange={e => setWFilters({ ...wFilters, site_id: e.target.value })} className="bg-white border border-[#D91E3F]/20 rounded-xl px-2.5 py-1.5">
+                <option value="">All Blood Banks</option>
+                {sites.filter(s => s.type !== 'hospital').map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+              <select value={wFilters.abo_rh} onChange={e => setWFilters({ ...wFilters, abo_rh: e.target.value })} className="bg-white border border-[#D91E3F]/20 rounded-xl px-2.5 py-1.5">
+                <option value="">All Blood Groups</option>
+                {['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'].map(g => <option key={g}>{g}</option>)}
+              </select>
+              <select value={wFilters.component} onChange={e => setWFilters({ ...wFilters, component: e.target.value })} className="bg-white border border-[#D91E3F]/20 rounded-xl px-2.5 py-1.5">
+                <option value="">All Components</option>
+                <option value="platelet">Platelets</option>
+                <option value="redcell">Red Cells</option>
+              </select>
+              <select value={wFilters.risk_level} onChange={e => setWFilters({ ...wFilters, risk_level: e.target.value })} className="bg-white border border-[#D91E3F]/20 rounded-xl px-2.5 py-1.5">
+                <option value="">All Risk Levels</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+              <select value={wFilters.horizon} onChange={e => setWFilters({ ...wFilters, horizon: e.target.value })} className="bg-white border border-[#D91E3F]/20 rounded-xl px-2.5 py-1.5">
+                <option value="7d">Next 7 Days</option>
+                <option value="72h">Next 72 Hours</option>
+                <option value="48h">Next 48 Hours</option>
+                <option value="24h">Next 24 Hours</option>
+              </select>
+            </div>
+
+            {/* Component & Site Risk + 7d Predicted Trend */}
+            <div className="grid md:grid-cols-2 gap-4">
+              <div className="bg-white/75 border border-[#D91E3F]/10 rounded-2xl p-3 space-y-2">
+                <div className="text-xs font-bold text-[#3B0A16] uppercase">Component & Bank Risk Breakdown</div>
+                <div className="flex flex-wrap gap-2">
+                  {(pred.by_component || []).map(c => (
+                    <Chip key={c.component} color={c.predicted_wasted > 0 ? 'amber' : 'green'}>
+                      {c.component}: {c.at_risk} at-risk ({c.predicted_wasted} pred. waste)
+                    </Chip>
+                  ))}
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto text-xs">
+                  {(pred.by_site || []).map(st => (
+                    <div key={st.site_id} className="flex items-center justify-between bg-white rounded-xl px-2.5 py-1.5 border border-[#D91E3F]/10">
+                      <span className="font-semibold text-[#3B0A16]">{st.site_name} {st.stale && <span className="text-amber-700">(Stale &gt;12h)</span>}</span>
+                      <span className="num text-[#3B0A16]/75">Crit: <b>{st.critical}</b> · High: <b>{st.high}</b> · Pred Waste: <b>{st.predicted_wasted}</b></span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="bg-white/75 border border-[#D91E3F]/10 rounded-2xl p-3">
+                <div className="text-xs font-bold text-[#3B0A16] uppercase mb-1">Predicted Wastage Trend (7d)</div>
+                <div style={{ height: 165 }}>
+                  <ResponsiveContainer>
+                    <LineChart data={pred.trend || []}>
+                      <XAxis dataKey="day" tick={{ fill: '#3B0A16', fontSize: 10 }} />
+                      <YAxis tick={{ fill: '#3B0A16', fontSize: 10 }} />
+                      <Tooltip />
+                      <Legend />
+                      <Line type="monotone" dataKey="predicted_waste" stroke="#D91E3F" strokeWidth={2} name="Predicted Waste" />
+                      <Line type="monotone" dataKey="high_risk_units" stroke="#F59E0B" strokeWidth={2} name="Critical/High Risk" />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            </div>
+
+            {/* Unit-Level Risk Table */}
+            {!(pred.filtered_units || []).length ? (
+              <Empty msg="No units match the selected wastage filters." />
+            ) : (
+              <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#D91E3F]/15 text-[#3B0A16]/70">
+                    <tr>
+                      <th className="py-2 pr-2">Unit ID</th>
+                      <th className="py-2 pr-2">Bank</th>
+                      <th className="py-2 pr-2">Component / Group</th>
+                      <th className="py-2 pr-2">Remaining</th>
+                      <th className="py-2 pr-2">Risk</th>
+                      <th className="py-2 pr-2">Reason</th>
+                      <th className="py-2">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#D91E3F]/10">
+                    {(pred.filtered_units || []).slice(0, 25).map(u => (
+                      <tr key={u.unit_id} className="hover:bg-white/70">
+                        <td className="py-2 pr-2 font-bold num">{u.unit_id}</td>
+                        <td className="py-2 pr-2">{u.site_name.split('·')[0].trim()}</td>
+                        <td className="py-2 pr-2">{u.component} · <b>{u.abo_rh}</b></td>
+                        <td className="py-2 pr-2 num">{u.remaining_hours}h</td>
+                        <td className="py-2 pr-2">
+                          <StatusPill status={u.risk_level === 'critical' ? 'critical' : u.risk_level === 'high' || u.risk_level === 'medium' ? 'expiring' : 'healthy'} label={u.risk_level} />
+                        </td>
+                        <td className="py-2 pr-2 text-[#3B0A16]/75 max-w-xs truncate">{u.reason}</td>
+                        <td className="py-2">
+                          <button onClick={() => setSelUnit(u)} className="px-2 py-1 rounded-lg bg-[#D91E3F]/10 text-[#D91E3F] font-semibold hover:bg-[#D91E3F]/20 cursor-pointer">Inspect</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </GlassCard>
+
+      {/* Unit Risk Detail Modal */}
+      {selUnit && (
+        <div className="fixed inset-0 z-50 bg-[#2A0810]/40 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setSelUnit(null)}>
+          <div className="glass-strong w-full max-w-md p-6 space-y-3" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h4 className="font-serif-display text-xl font-bold text-[#3B0A16]">Unit {selUnit.unit_id} · Risk Detail</h4>
+              <button onClick={() => setSelUnit(null)} className="p-1 rounded-lg hover:bg-rose-50 cursor-pointer"><X size={18} /></button>
+            </div>
+            <div className="text-xs space-y-1.5 text-[#3B0A16]/85">
+              <div><b>Blood Bank:</b> {selUnit.site_name}</div>
+              <div><b>Component & Group:</b> {selUnit.component} · {selUnit.abo_rh}</div>
+              <div><b>Expiry:</b> {new Date(selUnit.expires_at).toLocaleString()} ({selUnit.remaining_hours}h remaining)</div>
+              <div><b>Status:</b> {selUnit.status} · <b>FEFO Position:</b> #{selUnit.fefo_position}</div>
+              <div><b>Expected Local Consumption:</b> {selUnit.expected_consumption}u · <b>Waste Likelihood:</b> {Math.round(selUnit.waste_likelihood * 100)}%</div>
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950"><b>Reason:</b> {selUnit.reason}</div>
+            </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              {selUnit.recommendation_ref && (
+                <Btn small onClick={() => { openExplain(selUnit.recommendation_ref); setSelUnit(null) }}>
+                  Explain AI Redistribution
+                </Btn>
+              )}
+              <Btn small kind="ghost" onClick={() => setSelUnit(null)}>Close</Btn>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explainable AI Modal */}
+      {(explainData || explainLoading) && (
+        <div className="fixed inset-0 z-50 bg-[#2A0810]/40 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setExplainData(null)}>
+          <div className="glass-strong w-full max-w-2xl p-6 space-y-3 max-h-[85vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <h4 className="font-serif-display text-xl font-bold text-[#3B0A16]">Explainable AI Redistribution</h4>
+                {explainData && <Chip color={explainData.llm_used ? 'green' : 'blue'}>{explainData.llm_used ? `Groq (${explainData.model})` : 'Deterministic Fallback'}</Chip>}
+              </div>
+              <button onClick={() => setExplainData(null)} className="p-1 rounded-lg hover:bg-rose-50 cursor-pointer"><X size={18} /></button>
+            </div>
+            {explainLoading ? <Skeleton h={120} /> : explainData && (
+              <div className="space-y-3 text-xs text-[#3B0A16]/85">
+                <div className="p-3 rounded-2xl bg-rose-50 border border-[#D91E3F]/20 font-semibold">{explainData.summary}</div>
+                <div><b>Why Recommended:</b><ul className="list-disc pl-5 mt-1 space-y-0.5">{(explainData.why_recommended || []).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                <div><b>Expected Benefit:</b><ul className="list-disc pl-5 mt-1 space-y-0.5">{(explainData.expected_benefit || []).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                <div><b>Alternative Decisions & Constraints:</b><ul className="list-disc pl-5 mt-1 space-y-0.5">{(explainData.alternative_decisions || []).map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                {(explainData.unit_explanations || []).length > 0 && (
+                  <div>
+                    <b>Exact Optimizer-Selected Units (FEFO):</b>
+                    <div className="mt-1 space-y-1">
+                      {explainData.unit_explanations.map(u => (
+                        <div key={u.id} className="bg-white rounded-xl px-3 py-1.5 border border-[#D91E3F]/10 flex flex-wrap justify-between gap-2">
+                          <span><b>{u.id}</b> · {u.component} {u.abo_rh} · {u.remaining_hours}h left</span>
+                          <span className="text-[#3B0A16]/65">{u.selection_reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="text-[11px] text-[#3B0A16]/60">Advisory only — human approval required before any transfer.</div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

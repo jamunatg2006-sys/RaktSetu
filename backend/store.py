@@ -97,6 +97,10 @@ class Agent(Base):
     last_lat = Column(Float)
     last_lng = Column(Float)
     vehicle = Column(String)
+    capacity_units = Column(Integer, default=10)
+    equipment = Column(String, default="")
+    location_updated_at = Column(String, default="")
+    completed_tasks = Column(Integer, default=0)
 
 
 class Task(Base):
@@ -219,11 +223,25 @@ TABLES = {
 
 
 def init():
-    from sqlalchemy import Column as C, String as S, Table
     Base.metadata.create_all(engine)
-    # tiny key/value table for scenario flag
+    # Safe additive migrations for existing SQLite DBs without resetting data
     with engine.begin() as c:
         c.exec_driver_sql("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        cols = {r[1] for r in c.exec_driver_sql("PRAGMA table_info(agents)").fetchall()}
+        if "capacity_units" not in cols:
+            c.exec_driver_sql("ALTER TABLE agents ADD COLUMN capacity_units INTEGER DEFAULT 10")
+        if "equipment" not in cols:
+            c.exec_driver_sql("ALTER TABLE agents ADD COLUMN equipment TEXT DEFAULT ''")
+        if "location_updated_at" not in cols:
+            c.exec_driver_sql("ALTER TABLE agents ADD COLUMN location_updated_at TEXT DEFAULT ''")
+        if "completed_tasks" not in cols:
+            c.exec_driver_sql("ALTER TABLE agents ADD COLUMN completed_tasks INTEGER DEFAULT 0")
+        now_iso = datetime.now().isoformat()
+        c.exec_driver_sql("UPDATE agents SET location_updated_at = :ts WHERE location_updated_at IS NULL OR location_updated_at = ''", {"ts": now_iso})
+        c.exec_driver_sql("UPDATE agents SET equipment = 'platelet_agitator,cold_chain_box', capacity_units = 6 WHERE id = 'agent-1' AND (equipment IS NULL OR equipment = '')")
+        c.exec_driver_sql("UPDATE agents SET equipment = 'cold_chain_box', capacity_units = 4 WHERE id = 'agent-2' AND (equipment IS NULL OR equipment = '')")
+        c.exec_driver_sql("UPDATE agents SET equipment = 'platelet_agitator,cold_chain_box', capacity_units = 20 WHERE id = 'agent-3' AND (equipment IS NULL OR equipment = '')")
+        c.exec_driver_sql("UPDATE agents SET equipment = 'platelet_agitator,cold_chain_box', capacity_units = 15 WHERE id = 'courier-1' AND (equipment IS NULL OR equipment = '')")
 
 
 def to_dict(obj):

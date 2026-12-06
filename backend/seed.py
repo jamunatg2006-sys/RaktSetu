@@ -16,10 +16,10 @@ HOSPS = [
     ("hosp-2", "St Mary Hospital · MG Road", 12.9750, 77.6000, 2.0, 2),
 ]
 AGENTS = [
-    ("agent-1", "Ravi Kumar", "+91-98000-00001", "human", 12.9500, 77.6100, "Bike"),
-    ("agent-2", "Sana Sheikh", "+91-98000-00002", "human", 12.9300, 77.6300, "Bike"),
-    ("agent-3", "Arun Das", "+91-98000-00003", "human", 12.9750, 77.5900, "Van"),
-    ("courier-1", "Partner Courier · Dunzo-style", "+91-98000-00999", "partner_c", 12.9600, 77.6100, "Courier van"),
+    ("agent-1", "Ravi Kumar", "+91-98000-00001", "human", 12.9500, 77.6100, "Bike", 6, "platelet_agitator,cold_chain_box", 12),
+    ("agent-2", "Sana Sheikh", "+91-98000-00002", "human", 12.9300, 77.6300, "Bike", 4, "cold_chain_box", 8),
+    ("agent-3", "Arun Das", "+91-98000-00003", "human", 12.9750, 77.5900, "Van", 20, "platelet_agitator,cold_chain_box", 15),
+    ("courier-1", "Partner Courier · Dunzo-style", "+91-98000-00999", "partner_c", 12.9600, 77.6100, "Courier van", 15, "platelet_agitator,cold_chain_box", 5),
 ]
 
 
@@ -56,9 +56,10 @@ def seed(scenario="demo"):
             s.add(Site(id=sid, name=name, type=typ, lat=lat, lng=lng,
                        daily_demand=dem, safety_stock=safe,
                        last_updated=(now - timedelta(hours=hrs_ago)).isoformat()))
-        for aid, name, phone, kind, lat, lng, veh in AGENTS:
+        for aid, name, phone, kind, lat, lng, veh, cap, equip, comp_cnt in AGENTS:
             s.add(Agent(id=aid, name=name, phone=phone, kind=kind, status="on_shift",
-                        last_lat=lat, last_lng=lng, vehicle=veh))
+                        last_lat=lat, last_lng=lng, vehicle=veh, capacity_units=cap,
+                        equipment=equip, location_updated_at=now.isoformat(), completed_tasks=comp_cnt))
         # demo users (with password 'demo123' hashed via pbkdf2_hmac)
         import hashlib
         def _pw(p):

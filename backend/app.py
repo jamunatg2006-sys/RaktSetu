@@ -12,7 +12,7 @@ from . import ai_service
 from . import routing
 
 app = FastAPI(title="Blood & Platelet Exchange API")
-_raw_origins = os.getenv("CORS_ORIGINS") or os.getenv("FRONTEND_ORIGIN") or "*"
+_raw_origins = os.getenv("CORS_ORIGINS") or os.getenv("FRONTEND_ORIGIN") or "https://raktsetu-chi.vercel.app/"
 _origins = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
 _allow_all = "*" in _origins or not _origins
 app.add_middleware(

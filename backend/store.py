@@ -41,8 +41,10 @@ class Unit(Base):
 class User(Base):
     __tablename__ = "users"
     id = Column(String, primary_key=True)
+    email = Column(String, unique=True, default="")
+    password_hash = Column(String, default="")
     site_id = Column(String)
-    role = Column(String)
+    role = Column(String)  # hospital|bank|admin|coordinator|agent
     language = Column(String, default="en")
 
 

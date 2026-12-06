@@ -23,7 +23,7 @@ export default function BloodBag({
   const cardRef = useRef(null)
   const effectiveRisk = stale ? 'stale' : risk
   const meta = RISK_META[effectiveRisk] || RISK_META.healthy
-  const fillPct = Math.max(14, Math.min(92, Math.round((units / Math.max(1, maxUnits)) * 100)))
+  const fillPct = units <= 0 ? 0 : Math.max(18, Math.min(95, Math.round((units / Math.max(1, maxUnits)) * 95)))
 
   const handleMove = (e) => {
     if (!cardRef.current) return
@@ -53,7 +53,7 @@ export default function BloodBag({
       <div className="relative w-24 h-32 rounded-2xl rounded-t-xl border-2 border-[#2A0810]/15 bg-white overflow-hidden shadow-inner flex items-center justify-center">
         <div
           className="absolute bottom-0 left-0 right-0 transition-all duration-700 ease-out overflow-hidden"
-          style={{ height: `${units === 0 ? 10 : fillPct}%`, backgroundColor: meta.liquid }}
+          style={{ height: `${fillPct}%`, backgroundColor: meta.liquid }}
         >
           <svg viewBox="0 0 200 24" preserveAspectRatio="none" className="absolute -top-3 left-0 w-[200%] h-4 animate-liquid-wave">
             <path d="M0,12 Q25,2 50,12 T100,12 T150,12 T200,12 L200,24 L0,24 Z" fill={meta.liquidLight} opacity="0.75" />

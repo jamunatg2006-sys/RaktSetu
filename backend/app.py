@@ -1,11 +1,11 @@
 """FastAPI app: all /api routes + SSE stream + /api/ai/* (Groq w/ mock fallback)."""
-import uuid, random, json, asyncio, os
+import uuid, random, json, asyncio, os, hashlib, hmac, base64
 from datetime import datetime, timedelta
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from .store import init, db, q_all, audit, engine, to_dict, Site, Unit, Request, Transfer, Agent, Task, Ledger, AIAction, Manifest, TemperatureLog, Notification, StockEvent
+from .store import init, db, q_all, audit, engine, to_dict, Site, Unit, User, Request, Transfer, Agent, Task, Ledger, AIAction, Manifest, TemperatureLog, Notification, StockEvent
 from .seed import seed
 from . import logic
 from . import ai_service
@@ -28,6 +28,76 @@ def units_map():
 def site_dict():
     return {s["id"]: s for s in q_all("sites")}
 
+# ---------- auth ----------
+AUTH_SECRET = os.getenv("AUTH_SECRET", "raktsetu-demo-secret").encode()
+
+def _hash_pw(pw: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), b"raktsetu-salt", 10000).hex()
+
+def _make_token(payload: dict) -> str:
+    raw = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    sig = hmac.new(AUTH_SECRET, raw.encode(), hashlib.sha256).hexdigest()
+    return f"{raw}.{sig}"
+
+def _verify_token(token: str) -> dict | None:
+    try:
+        raw, sig = token.split(".", 1)
+        expected = hmac.new(AUTH_SECRET, raw.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return json.loads(base64.urlsafe_b64decode(raw.encode()).decode())
+    except Exception:
+        return None
+
+class RegisterIn(BaseModel):
+    email: str
+    password: str
+    role: str  # hospital | bank | admin
+    site_id: str = ""
+
+class LoginIn(BaseModel):
+    email: str
+    password: str
+
+@app.post("/api/auth/register")
+def auth_register(body: RegisterIn):
+    email = body.email.strip().lower()
+    role = body.role.strip().lower()
+    if role not in ("hospital", "bank", "admin"):
+        raise HTTPException(400, "Role must be hospital, bank, or admin")
+    if "@" not in email or len(body.password) < 4:
+        raise HTTPException(400, "Valid email and password (min 4 chars) required")
+    default_site = "hosp-1" if role == "hospital" else "bank-a"
+    site_id = body.site_id or default_site
+    uid = "u-" + uuid.uuid4().hex[:8]
+    with db() as s:
+        if s.query(User).filter_by(email=email).first():
+            raise HTTPException(409, "An account with this email already exists")
+        s.add(User(id=uid, email=email, password_hash=_hash_pw(body.password), site_id=site_id, role=role, language="en"))
+    user_out = {"id": uid, "email": email, "role": role, "site_id": site_id}
+    audit(email, "auth.register", role)
+    return {"token": _make_token(user_out), "user": user_out}
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn):
+    email = body.email.strip().lower()
+    pw_hash = _hash_pw(body.password)
+    with db() as s:
+        u = s.query(User).filter_by(email=email).first()
+        if not u or not hmac.compare_digest(u.password_hash or "", pw_hash):
+            raise HTTPException(401, "Invalid email or password")
+        user_out = {"id": u.id, "email": u.email, "role": u.role, "site_id": u.site_id}
+    audit(email, "auth.login", user_out["role"])
+    return {"token": _make_token(user_out), "user": user_out}
+
+@app.get("/api/auth/me")
+def auth_me(authorization: str = Header(default="")):
+    token = authorization.replace("Bearer ", "").strip()
+    data = _verify_token(token)
+    if not data:
+        raise HTTPException(401, "Invalid or expired session")
+    return {"user": data}
+
 # ---------- core ----------
 @app.get("/api/sites")
 def sites(): return q_all("sites")
@@ -41,6 +111,34 @@ def refresh_site(sid: str):
     audit("bank", "site.stock-refreshed", sid)
     bump()
     return {"ok": True, "site_id": sid}
+
+class SiteSettings(BaseModel):
+    daily_demand: float | None = None
+    safety_stock: int | None = None
+
+@app.post("/api/sites/{sid}/settings")
+def update_site_settings(sid: str, body: SiteSettings, x_role: str = Header(default=""), x_site_id: str = Header(default="")):
+    if x_role in ("hospital", "agent"):
+        raise HTTPException(403, "Only blood bank or admin staff can update site settings")
+    if x_role == "bank" and x_site_id and x_site_id != sid:
+        raise HTTPException(403, "Cannot modify another blood bank's settings")
+    with db() as s:
+        site = s.query(Site).filter_by(id=sid).first()
+        if not site:
+            raise HTTPException(404, "site not found")
+        if body.daily_demand is not None:
+            if body.daily_demand < 0:
+                raise HTTPException(400, "daily_demand must be >= 0")
+            site.daily_demand = float(body.daily_demand)
+        if body.safety_stock is not None:
+            if body.safety_stock < 0:
+                raise HTTPException(400, "safety_stock must be >= 0")
+            site.safety_stock = int(body.safety_stock)
+        site.last_updated = datetime.now().isoformat()
+        out = to_dict(site)
+    audit("bank", "site.settings-updated", sid, f"demand={out['daily_demand']}, safety={out['safety_stock']}")
+    bump()
+    return {"ok": True, "site": out}
 
 @app.get("/api/units")
 def units(site_id: str = ""):
@@ -106,7 +204,7 @@ def add_units(body: UnitAdd, x_role: str = Header(default=""), x_site_id: str = 
 @app.post("/api/units/{uid}/status")
 def update_unit_status(uid: str, body: dict, x_role: str = Header(default=""), x_site_id: str = Header(default="")):
     new_status = body.get("status", "")
-    if new_status not in ("available", "reserved", "issued", "expired", "quarantined", "transferred"):
+    if new_status not in ("available", "reserved", "issued", "expired", "quarantined", "transferred", "discarded"):
         raise HTTPException(400, "Invalid unit status")
     if x_role in ("hospital", "agent"):
         raise HTTPException(403, "Only blood bank or admin staff can update inventory")
@@ -149,7 +247,7 @@ def forecast(site_id: str, component: str = "platelet", days: int = 7):
 @app.get("/api/recommendations")
 def recs():
     sites = q_all("sites"); now = datetime.now()
-    r = logic.propose(sites, units_map(), now)
+    r = logic.propose(sites, units_map(), now, ledger=q_all("ledger"))
     nm = {s["id"]: s["name"] for s in sites}
     for x in r:
         x["from_name"] = nm.get(x["from_site"]); x["to_name"] = nm.get(x["to_site"])
@@ -163,6 +261,7 @@ class Decide(BaseModel):
 def approve(d: Decide):
     tid = "t-" + uuid.uuid4().hex[:8]
     is_swap = d.type == "swap" and d.return_units > 0
+    is_take_back = d.type == "take_back"
     net_owed = max(0, d.units - d.return_units)
     lid = None
     with db() as s:
@@ -174,7 +273,20 @@ def approve(d: Decide):
             status="pending_partner_approval" if is_swap else "approved",
             agent_id="", fee=400, component=d.component, proposed_by="human",
         ))
-        if not is_swap and net_owed > 0:
+        if is_take_back:
+            rem_to_apply = d.units
+            open_rows = s.query(Ledger).filter_by(creditor=d.to_site, debtor=d.from_site, component=d.component).all()
+            for row in open_rows:
+                if row.status == "settled" or rem_to_apply <= 0:
+                    continue
+                owed = max(0, row.units - (row.paid_units or 0))
+                apply_u = min(owed, rem_to_apply)
+                if apply_u > 0:
+                    row.paid_units = (row.paid_units or 0) + apply_u
+                    row.status = "settled" if row.paid_units >= row.units else "partially_settled"
+                    rem_to_apply -= apply_u
+                    lid = row.id
+        elif not is_swap and net_owed > 0:
             lid = "l-" + uuid.uuid4().hex[:8]
             s.add(Ledger(
                 id=lid, creditor=d.from_site, debtor=d.to_site,
@@ -182,7 +294,7 @@ def approve(d: Decide):
                 transfer_id=tid, due_by=(datetime.now() + timedelta(days=30)).isoformat(),
                 status="open",
             ))
-    audit("bank-staff", "transfer.approved", f"{d.units}x {d.component} {d.from_site}->{d.to_site}")
+    audit("bank-staff", "transfer.approved", f"{d.units}x {d.component} {d.from_site}->{d.to_site} ({d.type})")
     bump()
     return {"transfer_id": tid, "ledger_id": lid, "status": "pending_partner_approval" if is_swap else "approved"}
 
@@ -310,7 +422,7 @@ class ReqIn(BaseModel):
 @app.get("/api/requests/rank")
 def rank(hospital_id: str, component: str = "platelet", abo_rh: str = "O+", urgency: str = "routine", needs_fresh: bool = False):
     req = {"hospital_id": hospital_id, "component": component, "abo_rh": abo_rh, "urgency": urgency, "needs_fresh": needs_fresh}
-    return logic.rank_banks(req, q_all("sites"), units_map(), datetime.now())
+    return logic.rank_banks(req, q_all("sites"), units_map(), datetime.now(), include_out_of_stock=True)
 
 @app.get("/api/hospital/availability")
 def hospital_availability(hospital_id: str = "hosp-1", component: str = "", abo_rh: str = ""):
@@ -466,6 +578,82 @@ def req_agent(body: dict):
               component=body.get("component", "platelet"), proposed_by="human"))
     return mk_task(tid, body.get("requested_by", "bank-staff"))
 
+class ReturnReq(BaseModel):
+    hospital_id: str
+    bank_id: str
+    component: str = "platelet"
+    abo_rh: str = "O+"
+    units: int = 1
+    delivery_mode: str = "agent"
+    reason: str = "Unused valid units"
+
+@app.post("/api/returns")
+def create_return(body: ReturnReq):
+    if body.units < 1:
+        raise HTTPException(400, "Return units must be >= 1")
+    now = datetime.now()
+    with db() as s:
+        avail = s.query(Unit).filter_by(site_id=body.hospital_id, component=body.component, status="available").order_by(Unit.expires_at).all()
+        valid = [u for u in avail if u.abo_rh == body.abo_rh and logic.days_left(u.expires_at, now) > 0]
+        if not valid:
+            valid = [u for u in avail if logic.days_left(u.expires_at, now) > 0]
+        if len(valid) < body.units:
+            raise HTTPException(400, f"Insufficient unused valid {body.component} units at {body.hospital_id} ({len(valid)} available)")
+        for u in valid[:body.units]:
+            u.status = "reserved"
+            s.add(StockEvent(site_id=body.hospital_id, unit_id=u.id, event_type="reserved", component=u.component, abo_rh=u.abo_rh, detail=f"Reserved for return to {body.bank_id}", ts=now.isoformat()))
+        tid = "ret-" + uuid.uuid4().hex[:8]
+        s.add(Transfer(
+            id=tid, from_site=body.hospital_id, to_site=body.bank_id,
+            units=body.units, type="return", requested_by=body.hospital_id,
+            approved_by="", status="return_requested", agent_id="", fee=400,
+            component=body.component, proposed_by="human",
+        ))
+    task_info = mk_task(tid, body.hospital_id) if body.delivery_mode == "agent" else None
+    audit(body.hospital_id, "return.requested", tid, f"{body.units}x {body.component} -> {body.bank_id} ({body.delivery_mode})")
+    bump()
+    return {"transfer_id": tid, "status": "return_requested", "task": task_info}
+
+@app.post("/api/returns/{trid}/quality-check")
+def return_quality_check(trid: str, body: dict):
+    passed = bool(body.get("passed", True))
+    temp_ok = bool(body.get("temp_ok", True))
+    note = body.get("note", "")
+    ok = passed and temp_ok
+    now_iso = datetime.now().isoformat()
+    with db() as s:
+        tr = s.query(Transfer).filter_by(id=trid).first()
+        if not tr or tr.type != "return":
+            raise HTTPException(404, "Return transfer not found")
+        cand = s.query(Unit).filter_by(site_id=tr.from_site, component=tr.component, status="reserved").order_by(Unit.expires_at).limit(tr.units).all()
+        if not cand:
+            cand = s.query(Unit).filter_by(site_id=tr.to_site, component=tr.component, status="reserved").order_by(Unit.expires_at).limit(tr.units).all()
+        for u in cand:
+            if ok:
+                u.site_id = tr.to_site
+                u.status = "available"
+                s.add(StockEvent(site_id=tr.to_site, unit_id=u.id, event_type="returned_ok", component=u.component, abo_rh=u.abo_rh, detail=f"Return QC passed ({note or 'transport/storage OK'})", ts=now_iso))
+            else:
+                u.site_id = tr.to_site
+                u.status = "quarantined"
+                s.add(StockEvent(site_id=tr.to_site, unit_id=u.id, event_type="quarantined", component=u.component, abo_rh=u.abo_rh, detail=f"Return QC failed ({note or 'storage/quality check failed'})", ts=now_iso))
+        tr.status = "closed" if ok else "quarantined_review"
+        tr.approved_by = tr.to_site
+        to_site_out = tr.to_site
+        status_out = tr.status
+        task = s.query(Task).filter_by(transfer_id=trid).first()
+        if task:
+            task.temp_ok = 1 if temp_ok else 0
+            task.status = "closed" if ok else "failed_temp"
+            task.delivered_at = task.delivered_at or now_iso
+            if task.agent_id:
+                ag = s.query(Agent).filter_by(id=task.agent_id).first()
+                if ag and ag.kind == "human":
+                    ag.status = "on_shift"
+    audit(to_site_out or "bank", "return.quality_check", trid, f"passed={ok} {note}")
+    bump()
+    return {"ok": True, "passed": ok, "status": status_out}
+
 # agents
 @app.get("/api/agents")
 def agents(): return q_all("agents")
@@ -480,6 +668,17 @@ def shift(aid: str, body: dict):
 @app.get("/api/tasks")
 def tasks(agent_id: str = ""):
     all_t = q_all("tasks")
+    trs = {tr["id"]: tr for tr in q_all("transfers")}
+    um = units_map()
+    for t in all_t:
+        tr = trs.get(t["transfer_id"])
+        if tr:
+            t["component"] = tr.get("component", "platelet")
+            t["units"] = tr.get("units", 1)
+            t["transfer_type"] = tr.get("type", "give")
+            t["request_id"] = tr.get("request_id", "")
+            cands = [u["id"] for u in um.get(tr["from_site"], []) if u["component"] == t["component"] and u["status"] in ("reserved", "available")]
+            t["unit_ids"] = cands[:t["units"]]
     if agent_id: return [t for t in all_t if t["agent_id"] in ("", agent_id)]
     return all_t
 
@@ -557,14 +756,89 @@ def task_status(tid: str, body: dict):
     audit("agent", f"task.{st}", tid); bump(); return {"ok": True, "status": st}
 
 @app.post("/api/tasks/{tid}/qr-confirm")
-def qr(tid: str):
+def qr(tid: str, body: dict = {}):
+    unit_id = (body.get("unit_id") or "").strip()
     with db() as s:
         t = s.query(Task).filter_by(id=tid).first()
         if not t: raise HTTPException(404, "task not found")
-        t.qr_confirmed = 1; t.status = "picked_up"; t.picked_at = datetime.now().isoformat(); t.progress = 0.35
         tr = s.query(Transfer).filter_by(id=t.transfer_id).first()
+        if unit_id and tr:
+            match = s.query(Unit).filter_by(id=unit_id, site_id=tr.from_site).first()
+            if not match:
+                raise HTTPException(400, f"Unit ID {unit_id} not found at pickup site {tr.from_site}")
+        t.qr_confirmed = 1; t.status = "picked_up"; t.picked_at = datetime.now().isoformat(); t.progress = 0.35
         if tr: tr.status = "picked_up"
-    audit("agent", "task.qr-confirmed", tid); bump(); return {"ok": True, "status": "picked_up"}
+    audit("agent", "task.qr-confirmed", tid, f"unit={unit_id}" if unit_id else "simulated")
+    bump(); return {"ok": True, "status": "picked_up", "unit_id": unit_id}
+
+@app.post("/api/tasks/{tid}/fail-delivery")
+def fail_delivery(tid: str, body: dict):
+    outcome = body.get("outcome", "rejected")  # rejected | delayed
+    reason = body.get("reason", "Delivery rejected or delayed")
+    if outcome not in ("rejected", "delayed"):
+        raise HTTPException(400, "outcome must be rejected or delayed")
+    now_iso = datetime.now().isoformat()
+    with db() as s:
+        t = s.query(Task).filter_by(id=tid).first()
+        if not t: raise HTTPException(404, "task not found")
+        t.status = "failed_delivery" if outcome == "rejected" else "delayed"
+        tr = s.query(Transfer).filter_by(id=t.transfer_id).first()
+        flagged = []
+        if tr:
+            tr.status = "failed_delivery" if outcome == "rejected" else "delayed"
+            if outcome == "rejected":
+                cand = s.query(Unit).filter_by(site_id=tr.from_site, component=tr.component, status="reserved").order_by(Unit.expires_at).limit(tr.units).all()
+                if not cand:
+                    cand = s.query(Unit).filter_by(site_id=tr.from_site, component=tr.component, status="available").order_by(Unit.expires_at).limit(tr.units).all()
+                for u in cand:
+                    u.status = "quarantined"
+                    flagged.append(u.id)
+                    s.add(StockEvent(site_id=tr.from_site, unit_id=u.id, event_type="quarantined", component=u.component, abo_rh=u.abo_rh, detail=f"Failed delivery ({reason})", ts=now_iso))
+        if t.agent_id:
+            ag = s.query(Agent).filter_by(id=t.agent_id).first()
+            if ag and ag.kind == "human":
+                ag.status = "on_shift"
+        task_status_out = t.status
+    audit("coordinator", f"coordinator.alert.{outcome}_delivery", tid, f"{reason} (flagged={flagged})")
+    bump()
+    return {"ok": True, "status": task_status_out, "flagged_units": flagged, "coordinator_notified": True}
+
+@app.post("/api/tasks/{tid}/reassign")
+def reassign_task(tid: str, body: dict = {}):
+    return task_decline(tid)
+
+@app.post("/api/transfers/{trid}/quarantine-decision")
+def quarantine_decision(trid: str, body: dict):
+    decision = body.get("decision", "quarantine")  # return | quarantine | discard
+    note = body.get("note", "")
+    if decision not in ("return", "quarantine", "discard"):
+        raise HTTPException(400, "decision must be return, quarantine, or discard")
+    now_iso = datetime.now().isoformat()
+    with db() as s:
+        tr = s.query(Transfer).filter_by(id=trid).first()
+        if not tr: raise HTTPException(404, "transfer not found")
+        units_q = s.query(Unit).filter_by(site_id=tr.from_site, component=tr.component, status="quarantined").limit(tr.units).all()
+        if not units_q:
+            units_q = s.query(Unit).filter_by(site_id=tr.to_site, component=tr.component, status="quarantined").limit(tr.units).all()
+        for u in units_q:
+            if decision == "return":
+                u.status = "available"
+                ev = "returned_ok"
+            elif decision == "discard":
+                u.status = "discarded"
+                ev = "discarded"
+            else:
+                u.status = "quarantined"
+                ev = "quarantined"
+            s.add(StockEvent(site_id=u.site_id, unit_id=u.id, event_type=ev, component=u.component, abo_rh=u.abo_rh, detail=f"Coordinator decision: {decision} {note}".strip(), ts=now_iso))
+        tr.status = "closed" if decision in ("return", "discard") else "quarantined_review"
+        tr_status_out = tr.status
+        task = s.query(Task).filter_by(transfer_id=trid).first()
+        if task and decision in ("return", "discard"):
+            task.status = "closed"
+    audit("coordinator", f"transfer.decision.{decision}", trid, note)
+    bump()
+    return {"ok": True, "decision": decision, "status": tr_status_out}
 
 @app.post("/api/tasks/{tid}/temperature")
 def log_temperature(tid: str, body: dict):
@@ -694,22 +968,41 @@ def otp(tid: str, body: dict):
 def simulate(body: dict):
     days = int(body.get("days", 7))
     sites = q_all("sites"); um = units_map(); now = datetime.now()
-    off = sum(logic.simulate([u for u in um.get(s["id"], []) if u["status"] == "available"], s["daily_demand"], days, now)["wasted"] for s in sites if s["type"] != "hospital")
-    recs = logic.propose(sites, um, now, max_per_day=10)
+    def total_waste(unit_dict):
+        w = 0
+        for s in sites:
+            if s["type"] == "hospital":
+                continue
+            avail = [u for u in unit_dict.get(s["id"], []) if u["status"] == "available"]
+            for comp in ("platelet", "redcell"):
+                cu = [u for u in avail if u["component"] == comp]
+                if cu:
+                    w += logic.simulate(cu, s["daily_demand"], days, now)["wasted"]
+        return w
+    off = total_waste(um)
+    recs = logic.propose(sites, um, now, max_per_day=10, ledger=q_all("ledger"))
     moved = {s["id"]: list(um.get(s["id"], [])) for s in sites}
     for r in recs:
-        pool = sorted([u for u in moved[r["from_site"]] if u["component"] == r["component"]], key=lambda u: u["expires_at"])[:r["units"]]
+        pool = sorted([u for u in moved[r["from_site"]] if u["component"] == r["component"] and u["status"] == "available"], key=lambda u: u["expires_at"])[:r["units"]]
         moved[r["from_site"]] = [u for u in moved[r["from_site"]] if u not in pool]
         moved[r["to_site"]] = moved.get(r["to_site"], []) + pool
-    on = sum(logic.simulate([u for u in moved.get(s["id"], []) if u["status"] == "available"], s["daily_demand"], days, now)["wasted"] for s in sites if s["type"] != "hospital")
-    return {"off": {"wasted": off}, "on": {"wasted": on, "saved": off - on}}
+    on = total_waste(moved)
+    return {"off": {"wasted": off}, "on": {"wasted": on, "saved": max(0, off - on)}}
 
 @app.get("/api/impact")
 def impact():
     s = simulate({"days": 30})
-    return {"waste_off": s["off"]["wasted"], "waste_on": s["on"]["wasted"], "units_saved": s["on"]["saved"],
-            "shortages_avoided": max(0, s["on"]["saved"] // 2), "avg_response_min": 22, "avg_delivery_min": 74,
-            "assumptions": "synthetic data, calibrated to published discard rates",
+    saved = s["on"]["saved"]
+    waste_off = s["off"]["wasted"]
+    reduction_pct = round((saved / waste_off) * 100, 1) if waste_off > 0 else 0.0
+    daily_saved = round(saved / 30.0, 2)
+    monthly_saved = saved
+    annual_saved = round(saved * 12)
+    return {"waste_off": waste_off, "waste_on": s["on"]["wasted"], "units_saved": saved,
+            "daily_saved": daily_saved, "monthly_saved": monthly_saved, "annual_saved": annual_saved,
+            "reduction_pct": reduction_pct,
+            "shortages_avoided": max(0, saved // 2), "avg_response_min": 22, "avg_delivery_min": 74,
+            "assumptions": "synthetic/demo estimates, calibrated to published discard rates",
             "revenue": {"subscription": 5000, "fee": 400, "agent_cost": 225, "pilot_sites": 25, "growth_sites": 125}}
 
 @app.get("/api/scenarios")

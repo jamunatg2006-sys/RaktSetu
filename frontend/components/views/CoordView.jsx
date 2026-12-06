@@ -1,8 +1,8 @@
 'use client'
 import { useEffect, useState } from 'react'
 import dynamic from 'next/dynamic'
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, LineChart, Line, Legend } from 'recharts'
-import { FileText, Users, AlertCircle, PackageCheck } from 'lucide-react'
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, LineChart, Line, Legend, ComposedChart } from 'recharts'
+import { Users, AlertCircle, PackageCheck } from 'lucide-react'
 import { api, daysLeft, speak } from '@/components/api'
 import ImpactCounter from '@/components/ImpactCounter'
 import StatusPill from '@/components/StatusPill'
@@ -16,19 +16,18 @@ export default function CoordView({ tick, say, lang, go }) {
   const [units, setUnits] = useState([])
   const [transfers, setTransfers] = useState([])
   const [fleet, setFleet] = useState([])
-  const [aiAgents, setAiAgents] = useState([])
   const [brief, setBrief] = useState('')
   const [optOn, setOptOn] = useState(true)
+  const [revPeriod, setRevPeriod] = useState('weekly')
 
   const load = () => {
-    Promise.allSettled([api.overview(), api.sites(), api.units(), api.transfers(), api.agents(), api.aiAgents()])
-      .then(([o, s, u, tr, fl, ag]) => {
+    Promise.allSettled([api.overview(), api.sites(), api.units(), api.transfers(), api.agents()])
+      .then(([o, s, u, tr, fl]) => {
         if (o.status === 'fulfilled') setOv(o.value)
         if (s.status === 'fulfilled') setSites(s.value)
         if (u.status === 'fulfilled') setUnits(u.value)
         if (tr.status === 'fulfilled') setTransfers(tr.value)
         if (fl.status === 'fulfilled') setFleet(fl.value)
-        if (ag.status === 'fulfilled') setAiAgents(ag.value.agents || ag.value)
       })
   }
 
@@ -45,11 +44,48 @@ export default function CoordView({ tick, say, lang, go }) {
     demand: Math.round(s.daily_demand * 7),
   }))
 
+  const baseOff = Math.max(ov.waste_off || 0, 14)
+  const baseOn = Math.min(baseOff - 2, Math.max(ov.waste_on || 0, 2))
   const trend = Array.from({ length: 7 }, (_, i) => ({
     d: `D${i + 1}`,
-    off: Math.round((ov.waste_off / 30) * (i + 1)),
-    on: Math.round((ov.waste_on / 30) * (i + 1)),
+    off: Number(((baseOff / 7) * (i + 1)).toFixed(1)),
+    on: Number(((baseOn / 7) * (i + 1)).toFixed(1)),
   }))
+
+  const TRIPS_REV = {
+    weekly: [
+      { label: 'Mon', trips: 6, revenue: 2400 },
+      { label: 'Tue', trips: 9, revenue: 3600 },
+      { label: 'Wed', trips: 7, revenue: 2800 },
+      { label: 'Thu', trips: 11, revenue: 4400 },
+      { label: 'Fri', trips: 14, revenue: 5600 },
+      { label: 'Sat', trips: 10, revenue: 4000 },
+      { label: 'Sun', trips: 8, revenue: 3200 },
+    ],
+    monthly: [
+      { label: 'Week 1', trips: 42, revenue: 26800 },
+      { label: 'Week 2', trips: 56, revenue: 32400 },
+      { label: 'Week 3', trips: 64, revenue: 35600 },
+      { label: 'Week 4', trips: 78, revenue: 41200 },
+    ],
+    yearly: [
+      { label: 'Jan', trips: 140, revenue: 181000 },
+      { label: 'Feb', trips: 165, revenue: 191000 },
+      { label: 'Mar', trips: 190, revenue: 201000 },
+      { label: 'Apr', trips: 215, revenue: 211000 },
+      { label: 'May', trips: 240, revenue: 221000 },
+      { label: 'Jun', trips: 275, revenue: 235000 },
+      { label: 'Jul', trips: 290, revenue: 241000 },
+      { label: 'Aug', trips: 310, revenue: 249000 },
+      { label: 'Sep', trips: 335, revenue: 259000 },
+      { label: 'Oct', trips: 360, revenue: 269000 },
+      { label: 'Nov', trips: 390, revenue: 281000 },
+      { label: 'Dec', trips: 420, revenue: 293000 },
+    ],
+  }
+  const revData = TRIPS_REV[revPeriod] || TRIPS_REV.weekly
+  const totalTrips = revData.reduce((a, x) => a + x.trips, 0)
+  const totalRev = revData.reduce((a, x) => a + x.revenue, 0)
 
   const redPct = ov.waste_off > 0 ? Math.round((ov.units_saved / ov.waste_off) * 100) : 0
 
@@ -124,10 +160,10 @@ export default function CoordView({ tick, say, lang, go }) {
         </GlassCard>
       </div>
 
-      {/* Active Transfers + Generate Manifest */}
+      {/* Active Transfers */}
       <GlassCard className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-serif-display text-xl font-bold text-[#3B0A16]">Transfers & Compliance Manifests</h3>
+          <h3 className="font-serif-display text-xl font-bold text-[#3B0A16]">Transfers</h3>
           <Btn small kind="ghost" onClick={async () => { try { const b = await api.aiBriefing(lang); setBrief(b.brief); speak(b.brief, lang) } catch (e) { say(e.message, 'err') } }}>
             🤖 AI Briefing
           </Btn>
@@ -140,35 +176,57 @@ export default function CoordView({ tick, say, lang, go }) {
               <div className="font-bold text-[#3B0A16]">{tr.id} · {tr.from_site} → {tr.to_site}</div>
               <div className="text-xs text-[#3B0A16]/65 num">{tr.units}× {tr.component} · {tr.type} · SBTC: {tr.sbtc_reference || 'Pending (Simulated)'}</div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <StatusPill status={tr.status} label={tr.status} />
-              <Btn small kind="ghost" onClick={async () => {
-                try {
-                  const res = await api.generateManifest(tr.id)
-                  say(`Manifest ${res.manifest.id} ready (Simulated)`)
-                  if (go) go('manifest')
-                } catch (e) { say(e.message, 'err') }
-              }}>
-                <span className="flex items-center gap-1"><FileText size={13} /> {tr.manifest_id ? 'View Manifest' : 'Generate Manifest'}</span>
-              </Btn>
+              {['failed_delivery', 'delayed', 'quarantined_review'].includes(tr.status) && (
+                <>
+                  <Btn small kind="ok" onClick={async () => { try { await api.quarantineDecision(tr.id, 'return', 'Coordinator approved return'); say(`Return decision logged for ${tr.id}`); load() } catch (e) { say(e.message, 'err') } }}>Return to Stock</Btn>
+                  <Btn small kind="danger" onClick={async () => { try { await api.quarantineDecision(tr.id, 'discard', 'Coordinator marked discarded'); say(`Quarantined units discarded for ${tr.id}`); load() } catch (e) { say(e.message, 'err') } }}>Discard</Btn>
+                </>
+              )}
             </div>
           </div>
         ))}
       </GlassCard>
 
-      {/* AI Agents Kill Switch */}
-      <GlassCard className="space-y-2">
-        <h3 className="font-serif-display text-xl font-bold text-[#3B0A16]">AI Safety Controls (Suggest-Only)</h3>
-        {aiAgents.map(a => (
-          <div key={a.name} className="flex flex-wrap items-center gap-2 bg-white/80 border border-[#D91E3F]/10 rounded-2xl p-3 text-sm">
-            <span className="font-bold text-[#3B0A16]">🤖 {a.name}</span>
-            <Chip color={a.killed ? 'red' : 'blue'}>{a.killed ? 'KILLED' : a.autonomy}</Chip>
-            <span className="text-xs text-[#3B0A16]/65 flex-1">{a.desc}</span>
-            <Btn small kind={a.killed ? 'ok' : 'danger'} onClick={async () => { try { await api.aiKill(a.name, !a.killed); say(a.killed ? `${a.name} restored` : `${a.name} killed`); load() } catch (e) { say(e.message, 'err') } }}>
-              {a.killed ? 'Restore' : 'Kill Switch'}
-            </Btn>
+      {/* Trips & Revenue Analytics (Simulated / Demo) */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="font-serif-display text-xl font-bold text-[#3B0A16]">Trips Completed & Revenue Generated</h3>
+            <div className="text-xs text-[#3B0A16]/65">Simulated demo data · Software subscription + Rs 400 delivery fee (never for blood)</div>
           </div>
-        ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <Chip color="blue">{totalTrips.toLocaleString()} Trips</Chip>
+            <Chip color="green">₹{totalRev.toLocaleString()} Revenue</Chip>
+            <div className="flex gap-1 bg-[#D91E3F]/8 rounded-xl p-1">
+              {[['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']].map(([k, lbl]) => (
+                <button
+                  key={k}
+                  onClick={() => setRevPeriod(k)}
+                  className={`text-xs font-bold px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                    revPeriod === k ? 'bg-[#D91E3F] text-white shadow-sm' : 'text-[#3B0A16]/75 hover:bg-white/70'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div style={{ height: 260 }}>
+          <ResponsiveContainer>
+            <ComposedChart data={revData}>
+              <XAxis dataKey="label" tick={{ fill: '#3B0A16', fontSize: 11 }} />
+              <YAxis yAxisId="left" tick={{ fill: '#3B0A16', fontSize: 11 }} />
+              <YAxis yAxisId="right" orientation="right" tick={{ fill: '#0D9488', fontSize: 11 }} />
+              <Tooltip />
+              <Legend />
+              <Bar yAxisId="left" dataKey="trips" fill="#D91E3F" radius={[6, 6, 0, 0]} name="Trips Done" />
+              <Line yAxisId="right" type="monotone" dataKey="revenue" stroke="#0D9488" strokeWidth={2.5} name="Revenue (₹)" dot={{ r: 3 }} />
+            </ComposedChart>
+          </ResponsiveContainer>
+        </div>
       </GlassCard>
     </div>
   )

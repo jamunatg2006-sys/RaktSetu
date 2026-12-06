@@ -3,8 +3,12 @@ const B = '/api'
 async function j(r) { if (!r.ok) { throw new Error(await r.text() || r.statusText) } return r.json() }
 const post = (u, b = {}) => fetch(B + u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(j)
 export const api = {
+  register: (b) => post('/auth/register', b),
+  login: (b) => post('/auth/login', b),
+  me: (token) => fetch(B + '/auth/me', { headers: { Authorization: `Bearer ${token}` } }).then(j),
   sites: () => fetch(B + '/sites').then(j),
   refreshSite: (sid) => post(`/sites/${sid}/refresh`),
+  updateSiteSettings: (sid, b, role = 'bank', siteId = '') => fetch(B + `/sites/${sid}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-role': role, 'x-site-id': siteId }, body: JSON.stringify(b) }).then(j),
   units: (s = '') => fetch(B + `/units?site_id=${s}`).then(j),
   addUnits: (b, role = 'bank', siteId = '') => fetch(B + '/units', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-role': role, 'x-site-id': siteId }, body: JSON.stringify(b) }).then(j),
   updateUnitStatus: (uid, status, role = 'bank', siteId = '') => fetch(B + `/units/${uid}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-role': role, 'x-site-id': siteId }, body: JSON.stringify({ status }) }).then(j),
@@ -29,6 +33,9 @@ export const api = {
   reqDecline: (id, siteId = '') => fetch(B + `/requests/${id}/decline`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-role': 'bank', 'x-site-id': siteId }, body: JSON.stringify({}) }).then(j),
   transfers: () => fetch(B + '/transfers').then(j),
   requestAgent: (b) => post('/transfers/request-agent', b),
+  createReturn: (b) => post('/returns', b),
+  returnQualityCheck: (trid, b) => post(`/returns/${trid}/quality-check`, b),
+  quarantineDecision: (trid, decision, note = '') => post(`/transfers/${trid}/quarantine-decision`, { decision, note }),
   agents: () => fetch(B + '/agents').then(j),
   shift: (id, status) => post(`/agents/${id}/shift`, { status }),
   tasks: (a = '') => fetch(B + `/tasks?agent_id=${a}`).then(j),
@@ -36,7 +43,8 @@ export const api = {
   taskDecline: (id) => post(`/tasks/${id}/decline`),
   taskStatus: (id, s) => post(`/tasks/${id}/status`, { status: s }),
   taskReassign: (id, reason) => post(`/tasks/${id}/reassign`, { reason }),
-  qr: (id) => post(`/tasks/${id}/qr-confirm`),
+  qr: (id, unit_id = '') => post(`/tasks/${id}/qr-confirm`, unit_id ? { unit_id } : {}),
+  failDelivery: (id, outcome, reason) => post(`/tasks/${id}/fail-delivery`, { outcome, reason }),
   logTemp: (id, reading_c) => post(`/tasks/${id}/temperature`, { reading_c }),
   tempLogs: () => fetch(B + '/temperature-logs').then(j),
   manifests: () => fetch(B + '/manifests').then(j),
@@ -72,14 +80,14 @@ export function speak(text, lang = 'en') {
   try {
     const u = new SpeechSynthesisUtterance(text); u.lang = lang; u.rate = 1
     speechSynthesis.cancel(); speechSynthesis.speak(u)
-  } catch {}
+  } catch { }
 }
 export function listenOnce(lang = 'en', onResult, onError) {
   try {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition
     if (!SR) { onError && onError('no-sr'); return null }
     const r = new SR(); r.lang = lang; r.interimResults = true
-    r.onresult = (e) => { const t = Array.from(e.results).map(x => x[0].transcript).join(''); onResult(t, e.results[e.results.length-1].isFinal) }
+    r.onresult = (e) => { const t = Array.from(e.results).map(x => x[0].transcript).join(''); onResult(t, e.results[e.results.length - 1].isFinal) }
     r.onerror = (e) => onError && onError(e.error)
     r.start(); return r
   } catch (e) { onError && onError('err'); return null }

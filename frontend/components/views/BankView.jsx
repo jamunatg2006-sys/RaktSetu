@@ -37,9 +37,12 @@ export default function BankView({ tick, say }) {
   const [newGroup, setNewGroup] = useState('O+')
   const [newQty, setNewQty] = useState(2)
   const [newExp, setNewExp] = useState('')
+  const [dailyDemand, setDailyDemand] = useState('')
+  const [safetyStock, setSafetyStock] = useState('')
+  const [partialMap, setPartialMap] = useState({})
 
   const load = () => {
-    Promise.allSettled([
+    return Promise.allSettled([
       api.sites(),
       api.units(),
       api.recs(),
@@ -61,6 +64,13 @@ export default function BankView({ tick, say }) {
   }
 
   useEffect(() => { load() }, [tick, bank])
+  useEffect(() => {
+    const cs = sites.find((s) => s.id === bank)
+    if (cs) {
+      setDailyDemand(String(cs.daily_demand ?? 1))
+      setSafetyStock(String(cs.safety_stock ?? 2))
+    }
+  }, [sites, bank])
   if (!sites.length) return <Skeleton />
 
   const currentSite = sites.find((s) => s.id === bank)
@@ -79,13 +89,15 @@ export default function BankView({ tick, say }) {
 
   const myRecs = recs.filter((r) => r.from_site === bank || r.to_site === bank)
   const pendingSwaps = transfers.filter((tr) => tr.to_site === bank && tr.status === 'pending_partner_approval')
+  const incomingReturns = transfers.filter((tr) => tr.type === 'return' && tr.to_site === bank && !['closed', 'quarantined_review'].includes(tr.status))
   const inbox = reqs.filter((r) => !r.bank_id || r.bank_id === bank)
+  const exchangesBadge = inbox.length + pendingSwaps.length + incomingReturns.length
 
   const act = async (fn, msg) => {
     try {
       await fn
+      await load()
       say(msg)
-      load()
     } catch (e) {
       say(e.message, 'err')
     }
@@ -100,18 +112,23 @@ export default function BankView({ tick, say }) {
     setNewExp('')
   }
 
+  const maxBagUnits = Math.max(8, ...GROUPS.map((grp) => availUnits.filter((u) => u.abo_rh === grp).length))
   const bagCards = GROUPS.map((grp) => {
     const matching = availUnits.filter((u) => u.abo_rh === grp)
     const minD = matching.length ? Math.min(...matching.map((u) => daysLeft(u.expires_at))) : 0
     const risk = matching.length === 0 ? 'stale' : minD < 2 ? 'critical' : minD <= 6 ? 'expiring' : 'healthy'
+    const plt = matching.filter((u) => ['platelet', 'rdp', 'sdp'].includes(u.component.toLowerCase())).length
+    const rc = matching.filter((u) => ['redcell', 'prbc'].includes(u.component.toLowerCase())).length
+    const ffp = matching.length - plt - rc
+    const compLabel = [plt ? `${plt}p` : '', rc ? `${rc}rc` : '', ffp ? `${ffp}ffp` : ''].filter(Boolean).join(' · ') || 'Empty'
     return {
       group: grp,
       units: matching.length,
-      maxUnits: 8,
+      maxUnits: maxBagUnits,
       risk,
       stale: isStale,
-      component: matching[0]?.component || 'platelet',
-      expiryLabel: matching.length ? `${minD.toFixed(1)}d left` : 'Empty',
+      component: compLabel,
+      expiryLabel: matching.length ? `${minD.toFixed(1)}d left` : '0 units',
     }
   })
 
@@ -154,6 +171,11 @@ export default function BankView({ tick, say }) {
               }`}
             >
               <Icon size={14} /> {label}
+              {k === 'exchanges' && exchangesBadge > 0 && (
+                <span className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold ${tab === k ? 'bg-white text-[#D91E3F]' : 'bg-[#D91E3F] text-white'}`}>
+                  {exchangesBadge}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -194,6 +216,25 @@ export default function BankView({ tick, say }) {
         ))}
       </div>
 
+      {/* Incoming Hospital Returns (Quality Check — visible on any tab) */}
+      {incomingReturns.length > 0 && (
+        <GlassCard className="border-2 border-[#D91E3F]/30 space-y-3">
+          <h3 className="font-serif-display text-xl font-bold text-[#D91E3F]">Incoming Hospital Returns (Quality Check & Approval)</h3>
+          {incomingReturns.map((tr) => (
+            <div key={tr.id} className="flex flex-wrap items-center justify-between gap-3 bg-white/90 border border-[#D91E3F]/15 rounded-2xl p-3.5 text-sm">
+              <div>
+                <div className="font-bold text-[#2A0810]">{tr.id} · Return from {sites.find((s) => s.id === tr.from_site)?.name || tr.from_site} ({tr.units}× {tr.component})</div>
+                <div className="text-xs text-[#2A0810]/65">Status: {tr.status} · Requires transport/storage & receiving-site QC before re-entering stock</div>
+              </div>
+              <div className="flex gap-2">
+                <Btn small kind="ok" onClick={() => act(api.returnQualityCheck(tr.id, { passed: true, temp_ok: true, note: 'Storage & visual QC passed' }), 'QC Passed — units re-entered available stock')}>Pass QC & Restock</Btn>
+                <Btn small kind="danger" onClick={() => act(api.returnQualityCheck(tr.id, { passed: false, temp_ok: false, note: 'Cold-chain/QC failed' }), 'QC Failed — units quarantined')}>Fail QC (Quarantine)</Btn>
+              </div>
+            </div>
+          ))}
+        </GlassCard>
+      )}
+
       {/* TAB 1: INVENTORY & EXPIRY */}
       {tab === 'inventory' && (
         <div className="space-y-6">
@@ -227,6 +268,17 @@ export default function BankView({ tick, say }) {
               </label>
               <Btn type="submit" className="w-full">Add Units</Btn>
             </form>
+            <div className="mt-4 pt-3 border-t border-[#D91E3F]/10 flex flex-wrap items-end gap-3">
+              <label className="text-xs font-semibold text-[#2A0810]/75">Daily Consumption (units/day)
+                <input type="number" step="0.1" min="0" value={dailyDemand} onChange={(e) => setDailyDemand(e.target.value)} className="mt-1 block w-36 bg-white border border-[#D91E3F]/20 rounded-xl px-3 py-1.5 text-sm text-[#2A0810] num" />
+              </label>
+              <label className="text-xs font-semibold text-[#2A0810]/75">Min Safety Stock (units)
+                <input type="number" min="0" value={safetyStock} onChange={(e) => setSafetyStock(e.target.value)} className="mt-1 block w-36 bg-white border border-[#D91E3F]/20 rounded-xl px-3 py-1.5 text-sm text-[#2A0810] num" />
+              </label>
+              <Btn small kind="ghost" onClick={() => act(api.updateSiteSettings(bank, { daily_demand: Number(dailyDemand), safety_stock: Number(safetyStock) }, 'bank', bank), 'Updated daily consumption & safety stock')}>
+                Save Bank Thresholds
+              </Btn>
+            </div>
           </GlassCard>
 
           {/* Expiry Monitoring (6-day threshold) + Unit Inventory Table */}
@@ -288,11 +340,14 @@ export default function BankView({ tick, say }) {
                             <StatusPill status={u.status === 'expired' ? 'critical' : u.status === 'reserved' ? 'expiring' : u.status === 'available' ? 'healthy' : 'stale'} label={u.status} />
                           </td>
                           <td className="py-2 flex gap-1">
-                            {u.status === 'available' && (
+                            {u.status === 'available' ? (
                               <>
                                 <button onClick={() => act(api.updateUnitStatus(u.id, 'issued', 'bank', bank), `${u.id} marked issued`)} className="px-2 py-1 rounded-lg bg-emerald-50 text-emerald-800 font-semibold hover:bg-emerald-100 cursor-pointer">Issue</button>
                                 <button onClick={() => act(api.updateUnitStatus(u.id, 'expired', 'bank', bank), `${u.id} marked expired`)} className="px-2 py-1 rounded-lg bg-rose-50 text-[#D91E3F] font-semibold hover:bg-rose-100 cursor-pointer">Expire</button>
+                                <button onClick={() => act(api.updateUnitStatus(u.id, 'discarded', 'bank', bank), `${u.id} marked discarded`)} className="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 font-semibold hover:bg-slate-200 cursor-pointer">Discard</button>
                               </>
+                            ) : (
+                              <button onClick={() => act(api.updateUnitStatus(u.id, 'available', 'bank', bank), `${u.id} restored to available`)} className="px-2 py-1 rounded-lg bg-sky-50 text-sky-800 font-semibold hover:bg-sky-100 cursor-pointer">Restore</button>
                             )}
                           </td>
                         </tr>
@@ -342,29 +397,48 @@ export default function BankView({ tick, say }) {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <GlassCard className="lg:col-span-7 space-y-3">
               <h3 className="font-serif-display text-xl font-bold text-[#2A0810]">Recommended Exchanges</h3>
-              {!myRecs.length && <Empty msg="No waste-avoiding moves right now." />}
-              {myRecs.map((r, i) => (
+              {!myRecs.length && <Empty msg="Do Nothing — no safe/useful transfer available right now." />}
+              {myRecs.map((r, i) => {
+                const pUnits = Math.max(1, Math.min(r.units, Number(partialMap[i] ?? Math.max(1, r.units - 1))))
+                return (
                 <div key={i} className="rounded-2xl bg-white/90 border border-[#D91E3F]/15 p-4 space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-[#D91E3F] text-white uppercase">{r.type}</span>
+                    <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-[#D91E3F] text-white uppercase">{r.type.replace('_', ' ')}</span>
                     <span className="font-bold text-sm text-[#2A0810]">{r.units}× {r.component} · {r.from_name} → {r.to_name}</span>
                   </div>
                   <p className="text-xs text-[#2A0810]/75">{r.explanation}</p>
                   <div className="text-xs text-[#2A0810]/60 num">Waste {r.waste_before} → {r.waste_after} · {r.km} km · FEFO ✓</div>
-                  <div className="flex gap-2 pt-1 flex-wrap">
-                    <Btn small kind="ok" onClick={() => act(api.approveRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: r.units, type: 'swap', return_units: r.units }), 'Equal swap proposed — awaiting partner bank approval')}>
-                      Accept Equal Swap
-                    </Btn>
-                    <Btn small kind="ghost" onClick={() => act(api.approveRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: r.units, type: 'give', return_units: 0 }), 'Give approved — ledger credit recorded')}>
-                      Accept as Give (Credit)
-                    </Btn>
+                  <div className="flex gap-2 pt-1 flex-wrap items-center">
+                    {r.type === 'take_back' ? (
+                      <Btn small kind="ok" onClick={() => act(api.approveRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: r.units, type: 'take_back', return_units: 0 }), 'Take-back approved — ledger credit claimed')}>
+                        Accept Take Back (Claim Credit)
+                      </Btn>
+                    ) : (
+                      <>
+                        <Btn small kind="ok" onClick={() => act(api.approveRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: r.units, type: 'swap', return_units: r.units }), 'Equal swap proposed — awaiting partner bank approval')}>
+                          Accept Equal Swap
+                        </Btn>
+                        <Btn small kind="ghost" onClick={() => act(api.approveRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: r.units, type: 'give', return_units: 0 }), 'Give approved — ledger credit recorded')}>
+                          Accept as Give (Credit)
+                        </Btn>
+                      </>
+                    )}
+                    {r.units > 1 && (
+                      <div className="flex items-center gap-1">
+                        <input type="number" min={1} max={r.units - 1} value={pUnits} onChange={(e) => setPartialMap({ ...partialMap, [i]: e.target.value })} className="w-14 text-xs bg-white border border-[#D91E3F]/20 rounded-xl px-2 py-1 num" />
+                        <Btn small kind="ghost" onClick={() => act(api.approveRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: pUnits, type: r.type === 'take_back' ? 'take_back' : 'give', return_units: 0 }), `Partially approved (${pUnits}u)`)}>
+                          Partial
+                        </Btn>
+                      </div>
+                    )}
                     <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reject reason…" className="text-xs bg-white border border-[#D91E3F]/20 rounded-xl px-3 py-1.5 flex-1 min-w-[110px]" />
                     <Btn small kind="danger" onClick={() => act(api.declineRec({ from_site: r.from_site, to_site: r.to_site, component: r.component, units: r.units, reason }), 'Recommendation rejected')}>
                       Reject
                     </Btn>
                   </div>
                 </div>
-              ))}
+                )
+              })}
             </GlassCard>
 
             <GlassCard className="lg:col-span-5 space-y-3">
@@ -466,10 +540,15 @@ export default function BankView({ tick, say }) {
               <h3 className="font-serif-display text-xl font-bold text-[#2A0810]">Transaction History</h3>
               <div className="text-xs font-bold uppercase text-[#D91E3F]">Bank-to-Bank Exchanges ({myBankTransfers.length})</div>
               {myBankTransfers.map((tr) => (
-                <button key={tr.id} onClick={() => setDetailTx(tr)} className="w-full text-left flex items-center justify-between bg-white/85 border border-[#D91E3F]/12 rounded-xl px-3.5 py-2.5 text-xs hover:border-[#D91E3F] cursor-pointer">
-                  <span><b>{tr.id}</b> · {tr.from_site} → {tr.to_site} ({tr.units}u {tr.component})</span>
+                <div key={tr.id} className="flex items-center justify-between gap-2 bg-white/85 border border-[#D91E3F]/12 rounded-xl px-3.5 py-2.5 text-xs">
+                  <button onClick={() => setDetailTx(tr)} className="text-left flex-1 hover:text-[#D91E3F] cursor-pointer">
+                    <b>{tr.id}</b> · {tr.from_site} → {tr.to_site} ({tr.units}u {tr.component})
+                  </button>
+                  {tr.status === 'approved' && !tr.agent_id && (
+                    <Btn small kind="ghost" onClick={() => act(api.requestAgent({ transfer_id: tr.id, requested_by: bank }), `Agent requested for ${tr.id}`)}>Request Agent</Btn>
+                  )}
                   <StatusPill status={tr.status} label={tr.status} />
-                </button>
+                </div>
               ))}
               <div className="text-xs font-bold uppercase text-[#D91E3F] pt-2">Hospital Issues ({myHospIssues.length})</div>
               {myHospIssues.map((tr) => (
@@ -512,7 +591,7 @@ export default function BankView({ tick, say }) {
               <div><b>Component & Units:</b> {detailTx.units}× {detailTx.component} (Return: {detailTx.return_units || 0}u)</div>
               <div><b>Type:</b> {detailTx.type} · <b>Status:</b> {detailTx.status}</div>
               <div><b>Approved By:</b> {detailTx.approved_by || 'Pending'} · <b>Partner Approved:</b> {detailTx.partner_approved ? 'Yes' : 'No'}</div>
-              <div><b>Manifest:</b> {detailTx.manifest_id || 'Not generated'} · <b>SBTC (Sim):</b> {detailTx.sbtc_reference || 'Pending'}</div>
+              <div><b>SBTC (Sim):</b> {detailTx.sbtc_reference || 'Pending'}</div>
             </div>
           </div>
         </div>

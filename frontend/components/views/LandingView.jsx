@@ -1,21 +1,45 @@
 'use client'
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
-import { ArrowRight, Activity, RefreshCw, ShieldCheck, Building2, Truck } from 'lucide-react'
+import { ArrowRight, Activity, RefreshCw, ShieldCheck, Building2, Truck, Lock, UserPlus, LogIn } from 'lucide-react'
 import { api, daysLeft } from '../api'
 import BloodBag from '../BloodBag'
 import ImpactCounter from '../ImpactCounter'
 import StatusPill from '../StatusPill'
 import { Btn, NumberTicker } from '../ui'
 
-const Hero3DBag = lazy(() => import('../Hero3DBag'))
 const ALL_GROUPS = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-']
 
-export default function LandingView({ tick, onNavigate }) {
+export default function LandingView({ tick, onNavigate, user, onAuth, onLogout, say }) {
   const [units, setUnits] = useState([])
   const [sites, setSites] = useState([])
   const [sim, setSim] = useState({ off: { wasted: 14 }, on: { wasted: 2, saved: 12 } })
   const [optOn, setOptOn] = useState(true)
+  const [authTab, setAuthTab] = useState('signin') // signin | register
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [role, setRole] = useState('hospital')
+  const [authLoading, setAuthLoading] = useState(false)
+  const [authErr, setAuthErr] = useState('')
+
+  const submitAuth = async (e) => {
+    e.preventDefault()
+    setAuthErr('')
+    setAuthLoading(true)
+    try {
+      const res = authTab === 'signin'
+        ? await api.login({ email, password })
+        : await api.register({ email, password, role })
+      onAuth && onAuth(res)
+    } catch (err) {
+      let msg = err.message || 'Authentication failed'
+      try { msg = JSON.parse(msg).detail || msg } catch {}
+      setAuthErr(msg)
+      say && say(msg, 'err')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
 
   useEffect(() => {
     api.units().then(setUnits).catch(() => {})
@@ -106,11 +130,143 @@ export default function LandingView({ tick, onNavigate }) {
           </motion.div>
 
           <div className="lg:col-span-5">
-            <Suspense fallback={<div className="glass h-[360px] flex items-center justify-center text-sm text-[#2A0810]/60">Loading 3D Blood Bag…</div>}>
-              <Hero3DBag />
-            </Suspense>
+            <img
+              src="/hero-raktsetu.jpg"
+              alt="RaktSetu — Connect. Save. Life."
+              className="w-full h-auto rounded-3xl shadow-lg border border-[#D91E3F]/15 object-cover"
+            />
           </div>
         </div>
+      </section>
+
+      {/* ROLE-BASED SIGN IN & REGISTER */}
+      <section id="auth-portal" className="glass p-6 sm:p-8">
+        {user ? (
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="text-xs font-bold uppercase tracking-widest text-[#D91E3F]">Authenticated Session</div>
+              <h2 className="font-serif-display text-2xl font-bold text-[#2A0810]">
+                Signed in as {user.email} <span className="text-sm font-sans font-extrabold uppercase px-2.5 py-0.5 rounded-full bg-[#D91E3F]/10 text-[#D91E3F] ml-1">{user.role}</span>
+              </h2>
+              <p className="text-xs text-[#2A0810]/70">
+                {user.role === 'hospital' && 'Access: Hospital Dashboard & Live Agent Map Tracking'}
+                {user.role === 'bank' && 'Access: Blood Bank Dashboard & Agent Dashboard'}
+                {user.role === 'admin' && 'Access: Admin Dashboard'}
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Btn onClick={() => onNavigate(user.role === 'admin' ? 'coord' : user.role)}>
+                Open {user.role === 'admin' ? 'Admin' : user.role === 'bank' ? 'Blood Bank' : 'Hospital'} Dashboard →
+              </Btn>
+              {user.role === 'bank' && (
+                <Btn kind="ghost" onClick={() => onNavigate('agent')}>Open Agent Dashboard</Btn>
+              )}
+              <Btn kind="danger" onClick={onLogout}>Sign Out</Btn>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <div className="lg:col-span-5 space-y-3">
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-[#D91E3F]">
+                <Lock size={14} /> Role-Based Access Portal
+              </div>
+              <h2 className="font-serif-display text-3xl font-bold text-[#2A0810]">
+                Sign In or Register
+              </h2>
+              <p className="text-sm text-[#2A0810]/75 leading-relaxed">
+                Access is scoped to your role: <b>Hospital</b> (Hospital Dashboard &amp; Agent Map), <b>Blood Bank</b> (Blood Bank &amp; Agent Dashboards), or <b>Admin</b> (Admin Dashboard).
+              </p>
+              <div className="pt-2 space-y-1.5">
+                <div className="text-[11px] font-bold uppercase text-[#2A0810]/55">Quick Demo Accounts (Password: demo123)</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    ['hospital@raktsetu.demo', 'Hospital'],
+                    ['bank@raktsetu.demo', 'Blood Bank'],
+                    ['admin@raktsetu.demo', 'Admin'],
+                  ].map(([em, lbl]) => (
+                    <button
+                      key={em}
+                      type="button"
+                      onClick={() => { setAuthTab('signin'); setEmail(em); setPassword('demo123'); setAuthErr('') }}
+                      className="text-xs px-2.5 py-1 rounded-xl bg-white border border-[#D91E3F]/20 hover:border-[#D91E3F] text-[#2A0810] font-semibold cursor-pointer"
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 bg-white/85 rounded-3xl border border-[#D91E3F]/15 p-5 sm:p-6 space-y-4">
+              <div className="flex gap-1.5 bg-[#D91E3F]/8 rounded-2xl p-1 w-fit">
+                <button
+                  type="button"
+                  onClick={() => { setAuthTab('signin'); setAuthErr('') }}
+                  className={`text-xs sm:text-sm font-bold px-4 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition ${authTab === 'signin' ? 'bg-[#D91E3F] text-white shadow-sm' : 'text-[#2A0810]/75 hover:bg-white/70'}`}
+                >
+                  <LogIn size={14} /> Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAuthTab('register'); setAuthErr('') }}
+                  className={`text-xs sm:text-sm font-bold px-4 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition ${authTab === 'register' ? 'bg-[#D91E3F] text-white shadow-sm' : 'text-[#2A0810]/75 hover:bg-white/70'}`}
+                >
+                  <UserPlus size={14} /> Register
+                </button>
+              </div>
+
+              <form onSubmit={submitAuth} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="text-xs font-semibold text-[#2A0810]/80">
+                  Gmail / Email
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@gmail.com"
+                    className="mt-1 w-full bg-white border border-[#D91E3F]/20 rounded-xl px-3.5 py-2.5 text-sm text-[#2A0810]"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-[#2A0810]/80">
+                  Password
+                  <input
+                    type="password"
+                    required
+                    minLength={4}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
+                    className="mt-1 w-full bg-white border border-[#D91E3F]/20 rounded-xl px-3.5 py-2.5 text-sm text-[#2A0810]"
+                  />
+                </label>
+                {authTab === 'register' && (
+                  <label className="text-xs font-semibold text-[#2A0810]/80 sm:col-span-2">
+                    Role
+                    <select
+                      value={role}
+                      onChange={(e) => setRole(e.target.value)}
+                      className="mt-1 w-full bg-white border border-[#D91E3F]/20 rounded-xl px-3.5 py-2.5 text-sm text-[#2A0810] font-semibold"
+                    >
+                      <option value="hospital">Hospital</option>
+                      <option value="bank">Blood Bank</option>
+                      <option value="admin">Admin</option>
+                    </select>
+                  </label>
+                )}
+                {authErr && (
+                  <div className="sm:col-span-2 text-xs font-semibold text-[#D91E3F] bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                    {authErr}
+                  </div>
+                )}
+                <div className="sm:col-span-2 pt-1">
+                  <Btn type="submit" disabled={authLoading} className="w-full sm:w-auto px-6">
+                    {authLoading ? 'Please wait…' : authTab === 'signin' ? 'Sign In' : 'Create Account'}
+                  </Btn>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* LIVE STOCK PREVIEW: Spacious 4x2 grid */}
@@ -149,8 +305,8 @@ export default function LandingView({ tick, onNavigate }) {
           },
           {
             badge: '03 · VERIFIED DELIVERY',
-            title: 'QR + Temp + OTP + Manifest',
-            desc: 'Transfer agents verify QR pickup, log simulated cold-chain temperature (20–24°C / 2–6°C), confirm 4-digit OTP, and generate a printable manifest.',
+            title: 'QR + Temp + OTP',
+            desc: 'Transfer agents verify QR pickup, log simulated cold-chain temperature (20–24°C / 2–6°C), and confirm handover with a 4-digit OTP.',
             icon: ShieldCheck,
           },
         ].map((item) => (

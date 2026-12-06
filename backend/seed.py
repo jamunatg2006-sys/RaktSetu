@@ -24,6 +24,17 @@ AGENTS = [
 
 
 def seed(scenario="demo"):
+    saved_users = []
+    try:
+        with db() as s:
+            for u in s.query(User).all():
+                if u.id not in ("u-bank", "u-hosp", "u-coord") and getattr(u, "email", ""):
+                    saved_users.append({
+                        "id": u.id, "email": u.email, "password_hash": u.password_hash,
+                        "site_id": u.site_id, "role": u.role, "language": u.language,
+                    })
+    except Exception:
+        pass
     # Drop first: an older app.db (pre-SQLAlchemy schema) would otherwise lack
     # new columns (agents.kind, transfers.proposed_by, requests.source, …).
     try:
@@ -48,11 +59,15 @@ def seed(scenario="demo"):
         for aid, name, phone, kind, lat, lng, veh in AGENTS:
             s.add(Agent(id=aid, name=name, phone=phone, kind=kind, status="on_shift",
                         last_lat=lat, last_lng=lng, vehicle=veh))
-        # demo users (role switcher, no auth)
-        s.add(User(id="u-bank", site_id="bank-a", role="bank", language="en"))
-        s.add(User(id="u-hosp", site_id="hosp-1", role="hospital", language="en"))
-        s.add(User(id="u-agent", site_id="bank-a", role="agent", language="en"))
-        s.add(User(id="u-coord", site_id="bank-a", role="coordinator", language="en"))
+        # demo users (with password 'demo123' hashed via pbkdf2_hmac)
+        import hashlib
+        def _pw(p):
+            return hashlib.pbkdf2_hmac("sha256", p.encode(), b"raktsetu-salt", 10000).hex()
+        s.add(User(id="u-bank", email="bank@raktsetu.demo", password_hash=_pw("demo123"), site_id="bank-a", role="bank", language="en"))
+        s.add(User(id="u-hosp", email="hospital@raktsetu.demo", password_hash=_pw("demo123"), site_id="hosp-1", role="hospital", language="en"))
+        s.add(User(id="u-coord", email="admin@raktsetu.demo", password_hash=_pw("demo123"), site_id="bank-a", role="admin", language="en"))
+        for su in saved_users:
+            s.add(User(**su))
         uid = [0]
 
         def add(site, comp, abo, days_left, needs_fresh=0, status="available"):
@@ -69,9 +84,13 @@ def seed(scenario="demo"):
         if scenario == "demo":
             for _ in range(4):
                 add("bank-a", "platelet", "O+", 2.0)
-            for _ in range(5):
+            for _ in range(3):
                 add("bank-a", "redcell", "O+", 20)
             add("bank-a", "redcell", "A+", 25)
+            add("bank-a", "redcell", "A-", 18)
+            add("bank-a", "redcell", "B-", 22)
+            add("bank-a", "redcell", "AB+", 28)
+            add("bank-a", "redcell", "O-", 15)
             add("bank-a", "redcell", "B+", -1.0, status="expired")
             s.add(Ledger(
                 id="l-demo-1", creditor="bank-a", debtor="bank-b", component="platelet",
@@ -83,19 +102,35 @@ def seed(scenario="demo"):
                 units=3, paid_units=0, transfer_id="tr-demo-prev-2",
                 due_by=(now + timedelta(days=15)).isoformat(), status="open",
             ))
-            for _ in range(8):
+            for _ in range(6):
                 add("bank-b", "platelet", "O+", 5.0)
-            for _ in range(4):
+            add("bank-b", "platelet", "A+", 4.5)
+            add("bank-b", "platelet", "B+", 4.0)
+            for _ in range(2):
                 add("bank-b", "redcell", "O+", 30)
-            for _ in range(5):
+            add("bank-b", "redcell", "A-", 26)
+            add("bank-b", "redcell", "AB-", 24)
+            add("bank-b", "redcell", "B+", 19)
+            for _ in range(3):
                 add("bank-c", "platelet", "A+", 2.2)
-            for sid, *_ in [BANKS[2], BANKS[3], BANKS[4], BANKS[5]]:
+            add("bank-c", "platelet", "O+", 3.4)
+            add("bank-c", "platelet", "O-", 4.1)
+            add("bank-c", "platelet", "B+", 3.1)
+            add("bank-c", "platelet", "AB+", 3.8)
+            add("bank-c", "redcell", "O+", 24)
+            add("bank-c", "redcell", "A+", 28)
+            add("bank-c", "redcell", "A-", 21)
+            add("bank-c", "redcell", "B-", 19)
+            add("bank-c", "redcell", "AB+", 30)
+            for sid, *_ in [BANKS[3], BANKS[4], BANKS[5]]:
                 for _ in range(4):
-                    add(sid[0], "platelet", rng.choice(["O+", "A+", "B+"]), round(rng.uniform(1.8, 5), 1))
+                    add(sid, "platelet", rng.choice(["O+", "O-", "A+", "A-", "B+", "B-", "AB+", "AB-"]), round(rng.uniform(1.8, 5), 1))
                 for _ in range(3):
-                    add(sid[0], "redcell", rng.choice(["O+", "A+", "B+"]), round(rng.uniform(10, 35), 1))
+                    add(sid, "redcell", rng.choice(["O+", "O-", "A+", "A-", "B+", "B-", "AB+", "AB-"]), round(rng.uniform(10, 35), 1))
             add("hosp-2", "platelet", "O+", 3.5)
             add("hosp-2", "platelet", "O+", 3.0)
+            add("hosp-1", "platelet", "O+", 3.5)
+            add("hosp-1", "platelet", "O+", 3.0)
             add("hosp-1", "redcell", "O+", 20)
             # Pending partner swap for Bank A to verify dual-bank approval
             s.add(Transfer(
@@ -155,10 +190,12 @@ def seed(scenario="demo"):
                 for _ in range(rng.randint(3, 9)):
                     comp = "platelet" if rng.random() < 0.6 else "redcell"
                     dl = round(rng.uniform(0.5, 5), 1) if comp == "platelet" else round(rng.uniform(5, 35), 1)
-                    add(sid[0], comp, rng.choice(["O+", "A+", "B+", "O-"]),
+                    add(sid, comp, rng.choice(["O+", "A+", "B+", "O-"]),
                         dl, needs_fresh=1 if rng.random() < 0.1 else 0)
             add("hosp-2", "platelet", "O+", 3.5)
             add("hosp-2", "platelet", "A+", 3.0)
+            add("hosp-1", "platelet", "O+", 3.5)
+            add("hosp-1", "redcell", "O+", 20)
         s.execute(__import__("sqlalchemy").text("DELETE FROM meta WHERE k='scenario'"))
         s.execute(__import__("sqlalchemy").text("INSERT INTO meta(k,v) VALUES('scenario', :v)"), {"v": scenario})
     return scenario

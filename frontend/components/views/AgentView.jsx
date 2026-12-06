@@ -21,11 +21,14 @@ function useIcon() {
 export default function AgentView({ tick, say, lang }) {
   const [agents, setAgents] = useState([])
   const [aid, setAid] = useState('agent-1')
+  const [allTasks, setAllTasks] = useState([])
   const [tasks, setTasks] = useState([])
   const [sites, setSites] = useState([])
   const [qrOpen, setQrOpen] = useState(null)
+  const [qrUnitId, setQrUnitId] = useState('')
   const [tempInput, setTempInput] = useState({})
   const [otpInput, setOtpInput] = useState({})
+  const [failReason, setFailReason] = useState({})
   const [brief, setBrief] = useState('')
   const icon = useIcon()
 
@@ -33,6 +36,7 @@ export default function AgentView({ tick, say, lang }) {
     Promise.all([api.agents(), api.tasks(), api.sites()])
       .then(([a, tks, s]) => {
         setAgents(a)
+        setAllTasks(tks)
         setTasks(tks.filter(x => !x.agent_id || x.agent_id === aid))
         setSites(s)
       }).catch(() => {})
@@ -71,7 +75,10 @@ export default function AgentView({ tick, say, lang }) {
       <div className="glass p-4 flex flex-wrap items-center gap-2.5">
         <Truck size={18} className="text-[#D91E3F]" />
         <select value={aid} onChange={e => setAid(e.target.value)} className="text-sm bg-white border border-[#D91E3F]/20 rounded-xl px-3 py-1.5 text-[#3B0A16] font-semibold flex-1 min-w-[160px]">
-          {agents.map(a => <option key={a.id} value={a.id}>{a.name} · {a.kind === 'partner_c' ? 'courier' : a.vehicle}</option>)}
+          {agents.map(a => {
+            const activeCnt = allTasks.filter(t => t.agent_id === a.id && !['closed', 'delivered', 'failed_temp', 'declined', 'failed_delivery'].includes(t.status)).length
+            return <option key={a.id} value={a.id}>{a.name} · {a.kind === 'partner_c' ? 'courier' : a.vehicle}{activeCnt ? ` (${activeCnt} active)` : ''}</option>
+          })}
         </select>
         <StatusPill status={onShift ? 'healthy' : 'stale'} label={onShift ? 'On Shift' : 'Off Shift'} />
         <Btn small kind={onShift ? 'danger' : 'ok'} onClick={() => act(api.shift(aid, onShift ? 'off_shift' : 'on_shift'), onShift ? 'Shift off' : 'Shift on')}>
@@ -112,6 +119,10 @@ export default function AgentView({ tick, say, lang }) {
 
             <div className="text-xs font-medium text-[#3B0A16]/75 bg-white/75 rounded-2xl p-3 border border-[#D91E3F]/10 num">
               Pickup: <b>{a?.name || task.pickup_site}</b> → Drop: <b>{b?.name || task.drop_site}</b>
+              {task.request_id && <span className="ml-2 text-[#D91E3F] font-bold">· Req: {task.request_id}</span>}
+              {task.component && (
+                <div className="mt-1">Units: <b>{task.units || 1}× {task.component}</b>{task.unit_ids?.length ? ` (${task.unit_ids.join(', ')})` : ''}</div>
+              )}
               <div className="mt-1 flex flex-wrap gap-3">
                 <span>QR: {task.qr_confirmed ? '✓ Verified' : 'Pending'}</span>
                 <span>Temp: {task.temp_ok === 0 ? '⚠️ Failed (Quarantined)' : task.temperature_log_ref ? `✓ ${task.temperature_log_ref}` : 'Pending'}</span>
@@ -129,7 +140,7 @@ export default function AgentView({ tick, say, lang }) {
               </div>
             )}
 
-            {/* Step 1: Accept / Decline / QR Pickup Scan */}
+            {/* Step 1: Accept / Decline → Step 2: QR Pickup Scan → Step 3: Start Transit */}
             <div className="flex flex-wrap gap-2">
               {(task.status === 'requested' || task.status === 'assigned') && (
                 <>
@@ -137,7 +148,7 @@ export default function AgentView({ tick, say, lang }) {
                   <Btn small kind="danger" onClick={() => act(api.taskDecline(task.id), 'Declined — reassigned')}>Decline</Btn>
                 </>
               )}
-              {(task.status === 'assigned' || !task.qr_confirmed) && (
+              {task.status === 'accepted' && !task.qr_confirmed && (
                 <Btn small onClick={() => setQrOpen(task.id)}>
                   <span className="flex items-center gap-1"><QrCode size={14} /> QR Pickup Scan (Simulated)</span>
                 </Btn>
@@ -154,10 +165,16 @@ export default function AgentView({ tick, say, lang }) {
               <div className="rounded-2xl bg-rose-50 border border-[#D91E3F]/25 p-4 text-center space-y-2">
                 <div className="text-xs font-bold text-[#D91E3F] uppercase">Simulated QR Pickup Verification</div>
                 <div className="text-4xl tracking-widest text-[#3B0A16]">▦▦▦</div>
-                <p className="text-xs text-[#3B0A16]/75">Verify Unit ID & record pickup timestamp</p>
+                <p className="text-xs text-[#3B0A16]/75">Verify Unit ID & record pickup timestamp{task.unit_ids?.length ? ` (Expected: ${task.unit_ids[0]})` : ''}</p>
+                <input
+                  value={qrUnitId}
+                  onChange={e => setQrUnitId(e.target.value)}
+                  placeholder={task.unit_ids?.[0] || 'Unit ID (optional)'}
+                  className="text-xs bg-white border border-[#D91E3F]/20 rounded-xl px-3 py-1.5 w-44 text-[#3B0A16] num mx-auto block"
+                />
                 <div className="flex gap-2 justify-center">
-                  <Btn small kind="ok" onClick={() => { act(api.qr(task.id), 'QR pickup verified (Simulated)'); setQrOpen(null) }}>Confirm QR Scan</Btn>
-                  <Btn small kind="ghost" onClick={() => setQrOpen(null)}>Cancel</Btn>
+                  <Btn small kind="ok" onClick={() => { act(api.qr(task.id, qrUnitId), 'QR pickup verified (Simulated)'); setQrOpen(null); setQrUnitId('') }}>Confirm QR Scan</Btn>
+                  <Btn small kind="ghost" onClick={() => { setQrOpen(null); setQrUnitId('') }}>Cancel</Btn>
                 </div>
               </div>
             )}
@@ -182,11 +199,11 @@ export default function AgentView({ tick, say, lang }) {
               </div>
             </div>
 
-            {/* Step 3: OTP Delivery Confirmation (Simulated) */}
-            {task.status !== 'closed' && (
+            {/* Step 4: OTP Delivery Confirmation (available as soon as task is accepted) */}
+            {['accepted', 'picked_up', 'in_transit'].includes(task.status) && (
               <div className="rounded-2xl bg-white/80 border border-[#D91E3F]/15 p-3.5 space-y-2">
                 <div className="flex items-center justify-between text-xs font-bold text-[#3B0A16]">
-                  <span className="flex items-center gap-1.5"><KeyRound size={14} className="text-[#D91E3F]" /> OTP Delivery Confirmation (Simulated)</span>
+                  <span className="flex items-center gap-1.5"><KeyRound size={14} className="text-[#D91E3F]" /> OTP Delivery Confirmation (Single Handover)</span>
                   <Chip color="amber">Demo OTP: {task.otp}</Chip>
                 </div>
                 <div className="flex items-center gap-2">
@@ -199,6 +216,16 @@ export default function AgentView({ tick, say, lang }) {
                   <Btn small kind="ok" onClick={() => act(api.otp(task.id, otpInput[task.id]), 'Handover confirmed via OTP (Simulated)')}>
                     Confirm Delivery
                   </Btn>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#D91E3F]/10">
+                  <input
+                    value={failReason[task.id] || ''}
+                    onChange={e => setFailReason({ ...failReason, [task.id]: e.target.value })}
+                    placeholder="Delay / rejection reason…"
+                    className="text-xs bg-white border border-[#D91E3F]/20 rounded-xl px-3 py-1 flex-1 min-w-[140px]"
+                  />
+                  <Btn small kind="ghost" onClick={() => act(api.failDelivery(task.id, 'delayed', failReason[task.id] || 'Traffic/handover delay'), 'Delivery delay reported to coordinator')}>Report Delay</Btn>
+                  <Btn small kind="danger" onClick={() => act(api.failDelivery(task.id, 'rejected', failReason[task.id] || 'Recipient rejected delivery'), 'Rejected delivery flagged for quarantine')}>Reject Delivery</Btn>
                 </div>
               </div>
             )}
